@@ -2,6 +2,7 @@
 //! file that describe its contents are read (an Unreal pak's footer and index), and a file taken
 //! out is streamed, so a pak of many gigabytes is fine.
 
+use super::artifact_tools::{WALK_CUT_NOTE, WalkOptions, unlisted_limitation, unread_files_note, walk_dir};
 use super::native_common::{params_json, spec};
 use super::static_input::{builder, format_err};
 use super::web_common::{Image, encode_png};
@@ -33,7 +34,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "game_archives_list",
             "List a game's archives",
-            "Find the packed files in a game's folder (absolute path): Unreal paks (.pak, checked by their footer) and IoStore containers (.utoc), Unity serialized files (.assets, level<n>, globalgamemanagers) and bundles (.bundle, data.unity3d), and Godot packs (.pck, or carried at the end of a program, checked by their mark, with how many files each declares), each with its size and the tool that lists it. Looks at most 8 folders deep and at 20000 entries.",
+            "Find the packed files in a game's folder (absolute path): Unreal paks (.pak, checked by their footer) and IoStore containers (.utoc), Unity serialized files (.assets, level<n>, globalgamemanagers) and bundles (.bundle, data.unity3d), and Godot packs (.pck, or carried at the end of a program, checked by their mark, with how many files each declares), each with its size and the tool that lists it. Looks at no more than 20000 files.",
             "Find the files a game keeps its pictures, sounds and models in.",
             Toolset::Formats,
             Effects::EVIDENCE,
@@ -88,7 +89,7 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "game_unity_asset_export",
             "Take an asset out of a Unity game",
-            "Save one object of a Unity serialized file (absolute path of a .assets or level file, or of a bundle: then `file` picks the serialized file inside, the first by default) as a file anyone can open, at `output` (an absolute path that doesn't exist yet), by its path_id from game_unity_list. A texture (Texture2D) becomes a PNG. A sound (AudioClip, Unity 5 and later) is read from the .resource file it's stored in: one in 16-bit PCM (Unity's uncompressed sound), mono or stereo, becomes a WAV, others (Vorbis, ADPCM…) are saved as the FMOD sound bank (FSB5) they're stored in; `output`'s extension is set to .wav or .fsb to match, and `saved_as` says which. Pixels are read inside the object or from the .resS file it streams from. Formats: Alpha8, R8, RGB24, RGBA32, ARGB32, BGRA32, RGB565, RGBA4444, ARGB4444, RHalf, RGHalf, RGBAHalf, RFloat, RGFloat, RGBAFloat, DXT1, DXT5, BC4, BC5, BC6H and BC7. Floating-point colours are shown in 8-bit sRGB and clip at white. Other formats (crunched, ASTC, ETC…) are refused with their name. Textures from Unity 2017.3 on.",
+            "Save one object of a Unity serialized file (absolute path of a .assets or level file, or of a bundle: then `file` picks the serialized file inside, the first by default) as a file anyone can open, at `output` (an absolute path that doesn't exist yet), by its path_id from game_unity_list. A texture (Texture2D) becomes a PNG. A sound (AudioClip, Unity 5 and later) is read from the .resource file it's stored in: one in 16-bit PCM (Unity's uncompressed sound), mono or stereo, becomes a WAV, others (Vorbis, ADPCM…) are saved as the FMOD sound bank (FSB5) they're stored in; `output`'s extension is set to .wav or .fsb to match, and `saved_as` says which. Pixels are read inside the object or from the .resS file it streams from. Formats: Alpha8, R8, RGB24, RGBA32, ARGB32, BGRA32, RGB565, RGBA4444, ARGB4444, RHalf, RGHalf, RGBAHalf, RFloat, RGFloat, RGBAFloat, DXT1, DXT5, BC4, BC5, BC6H, BC7, DXT1Crunched and DXT5Crunched. Floating-point colours are shown in 8-bit sRGB and clip at white. Other formats (ASTC, ETC…) are refused with their name. Textures from Unity 2017.3 on.",
             "Save a picture or a sound from a Unity game.",
             Toolset::Formats,
             Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM),
@@ -187,7 +188,7 @@ fn read_at(file: &mut File, path: &Path, at: u64, len: u64) -> Result<Vec<u8>, T
 }
 
 /// An opened pak: its footer and the files its index lists.
-struct Pak {
+pub(super) struct Pak {
     file: File,
     path: PathBuf,
     len: u64,
@@ -954,10 +955,10 @@ fn game_unity_asset_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
 /// The largest sound taken out (256 MiB).
 const MAX_SOUND_BYTES: u64 = 256 * 1024 * 1024;
 
-/// `out` ending in `.extension`: a `.wav` or `.fsb` it has is swapped, any other dot in its name kept.
-fn with_sound_extension(out: &Path, extension: &str) -> PathBuf {
+/// `out` ending in `.extension`: a `.wav`, `.fsb` or `.ogg` it has is swapped, any other dot in its name kept.
+pub(super) fn with_sound_extension(out: &Path, extension: &str) -> PathBuf {
     match out.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("wav" | "fsb") => out.with_extension(extension),
+        Some("wav" | "fsb" | "ogg") => out.with_extension(extension),
         _ => {
             let mut name = out.as_os_str().to_owned();
             name.push(".");
@@ -1071,7 +1072,7 @@ pub struct UnrealTextureParams {
 }
 
 /// Where a package's files come from.
-enum PackageSource {
+pub(super) enum PackageSource {
     /// Inside a pak: the entries named `<stem>.<extension>` (`stem` lower case, as shown).
     Pak { pak: Box<Pak>, stem: String },
     /// Loose files: `<stem>.<extension>` on disk.
@@ -1080,7 +1081,7 @@ enum PackageSource {
 
 impl PackageSource {
     /// One of the package's files, or None when it has none with that extension.
-    fn part(&mut self, extension: &str, cancel: &CancelToken) -> Result<Option<Vec<u8>>, ToolError> {
+    pub(super) fn part(&mut self, extension: &str, cancel: &CancelToken) -> Result<Option<Vec<u8>>, ToolError> {
         match self {
             PackageSource::Pak { pak, stem } => {
                 let want = format!("{stem}.{extension}");
@@ -1100,19 +1101,35 @@ impl PackageSource {
     }
 }
 
-fn game_unreal_texture_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
-    let p: UnrealTextureParams = parse_params(params)?;
-    if !p.permission {
-        return Err(ToolError::new(
-            ErrorCode::ConsentRequired,
-            "Unpacking a game's files needs your confirmation that you may: you made the game, or its rights holder allows it.",
-        )
-        .with_remediation("If that's so, ask again with permission set to true."));
+/// Unpacking a game's files needs the person's word that they may.
+pub(super) fn unpack_permission(permission: bool) -> Result<(), ToolError> {
+    if permission {
+        return Ok(());
     }
-    let out = new_output(&p.output)?;
-    let raw = PathBuf::from(&p.path);
+    Err(ToolError::new(
+        ErrorCode::ConsentRequired,
+        "Unpacking a game's files needs your confirmation that you may: you made the game, or its rights holder allows it.",
+    )
+    .with_remediation("If that's so, ask again with permission set to true."))
+}
+
+/// A cooked package's first export of one class, with where its other files are.
+pub(super) struct UnrealExport {
+    pub(super) source: PackageSource,
+    /// The package as the person named it.
+    pub(super) shown_name: String,
+    pub(super) names: Vec<String>,
+    pub(super) export: unreal_texture::Export,
+    /// The export's data, from the .uexp.
+    pub(super) data: Vec<u8>,
+}
+
+/// Open `path` (a .pak with the package's .uasset `file` inside, or a loose .uasset) and read its
+/// first export of `class`, a `what` (texture, sound) to the person.
+pub(super) fn unreal_export(ctx: &mut Ctx<'_>, path: &str, file: Option<&str>, class: &str, what: &str) -> Result<UnrealExport, ToolError> {
+    let raw = PathBuf::from(path);
     if !raw.is_absolute() {
-        return Err(ToolError::invalid(format!("{:?} is not an absolute path", p.path)).with_remediation("Pass the full path of the .pak or .uasset file."));
+        return Err(ToolError::invalid(format!("{path:?} is not an absolute path")).with_remediation("Pass the full path of the .pak or .uasset file."));
     }
     let cancel = ctx.cancel.clone();
     let loose = raw.extension().is_some_and(|x| x.eq_ignore_ascii_case("uasset"));
@@ -1120,12 +1137,12 @@ fn game_unreal_texture_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
         let name = raw.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         (PackageSource::Loose { stem: raw.with_extension("") }, name)
     } else {
-        let pak = open_pak(ctx, &p.path)?;
+        let pak = open_pak(ctx, path)?;
         if pak.footer.encrypted_index {
             return Err(ToolError::unsupported(format!("{}'s index is encrypted, so its files can't be found without the game's AES key.", pak.name)));
         }
-        let file = p.file.as_deref().map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| {
-            ToolError::invalid("file is needed for a pak: the texture's .uasset path inside it")
+        let file = file.map(str::trim).filter(|f| !f.is_empty()).ok_or_else(|| {
+            ToolError::invalid(format!("file is needed for a pak: the {what}'s .uasset path inside it"))
                 .with_remediation("game_pak_list shows the paths; filter it by .uasset.")
         })?;
         let lower = file.trim_start_matches("../").to_lowercase();
@@ -1135,21 +1152,31 @@ fn game_unreal_texture_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOu
     ctx.report(None, format!("Reading {shown_name}"));
     let missing = |ext: &str| {
         ToolError::new(ErrorCode::NotFound, format!("There's no .{ext} for {shown_name}."))
-            .with_remediation("A cooked texture is a .uasset with a .uexp beside it; game_pak_list shows what the pak holds.")
+            .with_remediation(format!("A cooked {what} is a .uasset with a .uexp beside it; game_pak_list shows what the pak holds."))
     };
     let uasset = source.part("uasset", &cancel)?.ok_or_else(|| missing("uasset"))?;
     let uexp = source.part("uexp", &cancel)?.ok_or_else(|| missing("uexp"))?;
     let package = unreal_texture::package(&uasset).map_err(|e| format_err(e, "an Unreal package"))?;
-    let export = package.exports.iter().find(|e| e.class == "Texture2D").ok_or_else(|| {
+    let export = package.exports.iter().find(|e| e.class == class).cloned().ok_or_else(|| {
         let classes: Vec<&str> = package.exports.iter().map(|e| e.class.as_str()).collect();
-        ToolError::unsupported(format!("{shown_name} isn't a texture (it holds {}).", classes.join(", ")))
+        ToolError::unsupported(format!("{shown_name} isn't a {what} (it holds {}).", classes.join(", ")))
     })?;
-    let start = export.serial_offset.checked_sub(package.header_size).ok_or_else(|| damaged("a texture's data lies before its .uexp"))?;
+    let start = export.serial_offset.checked_sub(package.header_size).ok_or_else(|| damaged(format!("a {what}'s data lies before its .uexp")))?;
     let data = usize::try_from(start)
         .ok()
         .and_then(|s| uexp.get(s..s.checked_add(usize::try_from(export.serial_size).ok()?)?))
-        .ok_or_else(|| damaged("a texture's data lies outside its .uexp"))?;
-    let texture = unreal_texture::texture(data, &package.names).map_err(|e| format_err(e, "an Unreal texture"))?;
+        .ok_or_else(|| damaged(format!("a {what}'s data lies outside its .uexp")))?
+        .to_vec();
+    Ok(UnrealExport { source, shown_name, names: package.names, export, data })
+}
+
+fn game_unreal_texture_export(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: UnrealTextureParams = parse_params(params)?;
+    unpack_permission(p.permission)?;
+    let out = new_output(&p.output)?;
+    let UnrealExport { mut source, shown_name, names, export, data } = unreal_export(ctx, &p.path, p.file.as_deref(), "Texture2D", "texture")?;
+    let cancel = ctx.cancel.clone();
+    let texture = unreal_texture::texture(&data, &names).map_err(|e| format_err(e, "an Unreal texture"))?;
     let layout = unreal_texture::layout(&texture.pixel_format)
         .ok_or_else(|| ToolError::unsupported(format!("{} is a {} texture, which isn't decoded here.", export.name, texture.pixel_format)))?;
     // The largest mip whose pixels the game ships (bigger ones can be stripped or kept elsewhere).
@@ -1222,9 +1249,8 @@ pub struct GameFolderParams {
     pub path: String,
 }
 
-/// Folders deep and entries looked at when searching a game's folder.
-const MAX_DEPTH: usize = 8;
-const MAX_ENTRIES: usize = 20_000;
+/// Files looked at when searching a game's folder.
+const MAX_FILES: usize = 20_000;
 
 /// Where a Godot pack starts in this file, when one does: at its start, or where a trailer at its
 /// end says, as long as the pack's mark is really there.
@@ -1255,34 +1281,38 @@ fn godot_declared_files(path: &Path) -> Option<u64> {
     Some(u64::from(u32::from_le_bytes(count.try_into().ok()?)))
 }
 
-/// What kind of archive a file is, and the tool that lists it; None when it isn't one.
-fn archive_kind(path: &Path) -> Option<(&'static str, &'static str)> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
+/// What kind of archive a file is, and the tool that lists it; None when it isn't one. An error
+/// when its name says it may be one and it can't be read.
+fn archive_kind(path: &Path) -> std::io::Result<Option<(&'static str, &'static str)>> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let head = |n: u64| -> Option<Vec<u8>> {
-        let mut f = File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
+    let head = |n: u64| -> std::io::Result<Vec<u8>> {
+        let mut f = File::open(path)?;
+        let len = f.metadata()?.len();
         let at = if n > 0 { 0 } else { len.saturating_sub(unreal_pak::FOOTER_READ as u64) };
         let n = if n > 0 { n.min(len) } else { len - at };
-        read_at(&mut f, path, at, n).ok()
+        read_at(&mut f, path, at, n).map_err(|e| std::io::Error::other(e.message))
     };
-    match ext.as_str() {
+    Ok(match ext.as_str() {
         // Chromium's .pak files share the extension: an Unreal pak has its footer.
         "pak" => {
-            let len = std::fs::metadata(path).ok()?.len();
+            let len = std::fs::metadata(path)?.len();
             unreal_pak::footer(&head(0)?, len).ok().map(|_| ("unreal_pak", "game_pak_list"))
         }
         "utoc" => Some(("unreal_iostore", "game_iostore_list")),
-        "bundle" | "unity3d" => head(8).filter(|h| h.starts_with(unity_bundle::MAGIC)).map(|_| ("unity_bundle", "game_unity_bundle_list")),
+        "bundle" | "unity3d" => head(8)?.starts_with(unity_bundle::MAGIC).then_some(("unity_bundle", "game_unity_bundle_list")),
         "assets" => Some(("unity_assets", "game_unity_list")),
-        "pck" => head(godot_pck::MAGIC.len() as u64).filter(|h| h.starts_with(godot_pck::MAGIC)).map(|_| ("godot_pck", "core_packed_files_list")),
+        "pck" => head(godot_pck::MAGIC.len() as u64)?.starts_with(godot_pck::MAGIC).then_some(("godot_pck", "core_packed_files_list")),
         // A Godot game can carry its pack at the end of its program.
-        "exe" | "x86_64" | "x86_32" | "x86" | "arm64" | "arm32" => godot_start(path).map(|_| ("godot_pck", "core_packed_files_list")),
+        "exe" | "x86_64" | "x86_32" | "x86" | "arm64" | "arm32" => {
+            head(1)?;
+            godot_start(path).map(|_| ("godot_pck", "core_packed_files_list"))
+        }
         "" if name == "globalgamemanagers" || name.strip_prefix("level").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => {
             Some(("unity_assets", "game_unity_list"))
         }
         _ => None,
-    }
+    })
 }
 
 fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
@@ -1292,33 +1322,23 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         return Err(ToolError::invalid(format!("{:?} isn't a folder", p.path)).with_remediation("Pass the full path of the game's folder."));
     }
     ctx.report(None, format!("Looking through {}", root.display()));
-    let (mut archives, mut seen, mut stack) = (Vec::new(), 0usize, vec![(root.clone(), 0usize)]);
-    while let Some((dir, depth)) = stack.pop() {
+    let options = WalkOptions { max_files: MAX_FILES, max_depth: 64, skip_dir: &|_| false, gitignore: false, include_hidden: true };
+    let walked = walk_dir(&root, &options, &ctx.cancel)?;
+    let (mut archives, mut unread) = (Vec::new(), Vec::new());
+    for file in &walked.files {
         ctx.cancel.check()?;
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten() {
-            seen += 1;
-            if seen > MAX_ENTRIES {
-                break;
-            }
-            let Ok(kind) = entry.file_type() else { continue };
-            let path = entry.path();
-            if kind.is_dir() && depth < MAX_DEPTH {
-                stack.push((path, depth + 1));
-            } else if kind.is_file()
-                && let Some((archive, tool)) = archive_kind(&path)
-            {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                let shown = path.strip_prefix(&root).unwrap_or(&path).display().to_string();
-                let mut row = json!({"path": path.display().to_string(), "name": shown, "kind": archive, "size": size, "list_tool": tool});
+        let path = &file.abs;
+        match archive_kind(path) {
+            Ok(Some((archive, tool))) => {
+                let shown = path.strip_prefix(&root).unwrap_or(path).display().to_string();
+                let mut row = json!({"path": path.display().to_string(), "name": shown, "kind": archive, "size": file.size, "list_tool": tool});
                 if archive == "godot_pck" {
-                    row["declared_files"] = json!(godot_declared_files(&path));
+                    row["declared_files"] = json!(godot_declared_files(path));
                 }
                 archives.push(row);
             }
-        }
-        if seen > MAX_ENTRIES {
-            break;
+            Ok(None) => {}
+            Err(e) => unread.push((file.rel.clone(), e.to_string())),
         }
     }
     archives.sort_by(|a, b| a["kind"].as_str().cmp(&b["kind"].as_str()).then(b["size"].as_u64().cmp(&a["size"].as_u64())));
@@ -1329,7 +1349,7 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
         [(id, _)] => id,
         _ => "mixed",
     };
-    let truncated = seen > MAX_ENTRIES;
+    let truncated = walked.truncated;
     let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let summary = if found.is_empty() {
         format!("{name}: no Unreal, Unity or Godot archives found.")
@@ -1338,26 +1358,28 @@ fn game_archives_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     };
     let mut lims = Vec::new();
     if truncated {
-        lims.push(Limitation::new("entries_capped", format!("Only the first {MAX_ENTRIES} files and folders were looked at.")));
+        lims.push(Limitation::new("entries_capped", format!("{WALK_CUT_NOTE}; at most {MAX_FILES} files are looked at")));
     }
+    lims.extend(unlisted_limitation(&walked.unlisted));
+    lims.extend(unread_files_note(&unread).map(|note| Limitation::new("unread_files", note)));
     let shown_count = archives.len() as u64;
     let b = builder(ctx, "game_archives_list", Subject { kind: "folder".into(), sha256: None, name: Some(name) }, params_json(&p))
         .result(json!({"folder": root.display().to_string(), "engine": engine, "archives": archives, "truncated": truncated}))
         .summary(summary)
         .confidence(Confidence::Observed)
         .limitations(lims)
-        .coverage(if truncated { super::static_input::partial(shown_count) } else { Coverage::complete(shown_count) })
+        .coverage(if truncated || !unread.is_empty() { super::static_input::partial(shown_count) } else { Coverage::complete(shown_count) })
         .location(Location::new("path", p.path.clone()));
     Ok(ToolOutput::evidence(b.build()?))
 }
 
-fn damaged(what: impl Into<String>) -> ToolError {
+pub(super) fn damaged(what: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::NotSupported, format!("The pak looks damaged: {}", what.into()))
         .with_remediation("Check the game's files (Steam: Verify integrity).")
 }
 
 /// A new output file's path: absolute, not there yet, in a folder that is.
-fn new_output(raw: &str) -> Result<PathBuf, ToolError> {
+pub(super) fn new_output(raw: &str) -> Result<PathBuf, ToolError> {
     let out = PathBuf::from(raw);
     if !out.is_absolute() {
         return Err(ToolError::invalid("output must be an absolute path"));
@@ -2091,18 +2113,23 @@ mod tests {
 
     #[test]
     fn saves_unity_textures_as_png() {
-        use craft_anything_testkit::games::{unity_bundle_with, unity_serialized_file, unity_texture2d};
+        use craft_anything_testkit::games::{unity_bundle_with, unity_crunched_512, unity_serialized_file, unity_texture2d};
         let e = Engine::new(crate::testing::session());
         let dir = tempfile::tempdir().unwrap();
         // 2×1 RGBA32 inline (stored bottom row first), and a 4×4 DXT1 block streamed from the .resS.
         let inline = unity_texture2d("2022.3.62f1", "Pair", 2, 1, 4, Some(&[255, 0, 0, 255, 0, 0, 255, 255]), None);
         let block = [0x00, 0xf8, 0x1f, 0x00, 0, 0, 0, 0]; // all red
         let streamed = unity_texture2d("2022.3.62f1", "Block", 4, 4, 10, None, Some(("sharedassets0.assets.resS", 16, 8)));
-        let crunched = unity_texture2d("2022.3.62f1", "Fancy", 4, 4, 28, Some(&[0; 16]), None);
-        let assets = unity_serialized_file("2022.3.62f1", &[(28, inline), (28, streamed), (1, vec![0; 16]), (28, crunched)]);
+        let crunched = unity_texture2d("2022.3.62f1", "Fancy", 512, 512, 28, Some(unity_crunched_512(false)), None);
+        let dxt5 = unity_crunched_512(true);
+        let crunched_streamed = unity_texture2d("2022.3.62f1", "Faded", 512, 512, 29, None, Some(("sharedassets0.assets.resS", 24, dxt5.len() as u32)));
+        let broken = unity_texture2d("2022.3.62f1", "Broken", 512, 512, 28, Some(&unity_crunched_512(false)[..100]), None);
+        let assets =
+            unity_serialized_file("2022.3.62f1", &[(28, inline), (28, streamed), (1, vec![0; 16]), (28, crunched), (28, crunched_streamed), (28, broken)]);
         std::fs::write(dir.path().join("sharedassets0.assets"), &assets).unwrap();
         let mut ress = vec![0u8; 16];
         ress.extend_from_slice(&block);
+        ress.extend_from_slice(dxt5);
         std::fs::write(dir.path().join("sharedassets0.assets.resS"), &ress).unwrap();
         let call = |path: &std::path::Path, id: i64, out: &str| {
             e.call("game_unity_asset_export", json!({"path": path, "path_id": id, "output": dir.path().join(out)}), CallOptions::new(Caller::Mcp))
@@ -2116,7 +2143,13 @@ mod tests {
         assert_eq!(v["result"]["streamed_from"].as_str(), Some("sharedassets0.assets.resS"));
         assert!(decode("block.png").rgba.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
         assert!(call(&file, 3, "x.png").unwrap_err().message.contains("GameObject objects can't be taken out yet"));
-        assert!(call(&file, 4, "x.png").unwrap_err().message.contains("DXT1Crunched"));
+        for (id, out, format) in [(4, "fancy.png", "DXT1Crunched"), (5, "faded.png", "DXT5Crunched")] {
+            let v = call(&file, id, out).unwrap().to_json();
+            assert_eq!((v["result"]["format"].as_str(), v["result"]["width"].as_u64()), (Some(format), Some(512)), "{v}");
+            let png = decode(out);
+            assert!(png.rgba.as_chunks::<4>().0.iter().any(|p| p[..3] != png.rgba[..3]), "{out} is a picture, not a fill");
+        }
+        assert!(call(&file, 6, "x.png").unwrap_err().message.contains("crunched pixels"));
         assert!(call(&file, 9, "x.png").unwrap_err().message.contains("no object with path id 9"));
         assert!(call(&file, 1, "pair.png").unwrap_err().message.contains("already exists"));
         assert!(!dir.path().join("x.png").exists(), "nothing written on a refusal");
@@ -2286,6 +2319,47 @@ mod tests {
             "Chromium's pak and the .resS aren't archives"
         );
         assert!(e.call("game_archives_list", json!({"path": "relative"}), CallOptions::new(Caller::Mcp)).is_err());
+    }
+
+    /// Archives more than eight folders deep, in a folder that couldn't be listed or in a file that
+    /// couldn't be read were left out of a list said to be complete.
+    #[test]
+    fn what_a_games_folder_keeps_from_the_search_is_said() {
+        use super::super::artifact_tools::walk_testing::{assert_names_unlisted, close, unlisted_message};
+        let dir = tempfile::tempdir().unwrap();
+        let deep = "Game.app/Contents/Resources/Data/StreamingAssets/aa/StandaloneOSX/world/one/two";
+        for folder in [deep, "closed"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+            std::fs::write(dir.path().join(folder).join("world.bundle"), craft_anything_testkit::games::unity_bundle()).unwrap();
+        }
+        let programs = ["game.exe", "game.pak", "game.pck", "ui.bundle"].map(|name| dir.path().join(name));
+        for path in &programs {
+            std::fs::write(path, craft_anything_testkit::games::unity_bundle()).unwrap();
+        }
+        let e = Engine::new(crate::testing::session());
+        let list = || e.call("game_archives_list", json!({"path": dir.path()}), CallOptions::new(Caller::Mcp)).unwrap().to_json();
+        let names = |v: &serde_json::Value| -> Vec<String> {
+            let mut names: Vec<_> = v["result"]["archives"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().replace('\\', "/")).collect();
+            names.sort();
+            names
+        };
+        let unread =
+            |v: &serde_json::Value| v["limitations"].as_array().unwrap().iter().find(|l| l["code"] == "unread_files").map(|l| l["message"].to_string());
+        let whole = list();
+        assert_eq!(names(&whole), [&format!("{deep}/world.bundle"), "closed/world.bundle", "ui.bundle"]);
+        assert_eq!((&whole["coverage"]["status"], unlisted_message(&whole), unread(&whole)), (&json!("complete"), None, None));
+
+        let Some(closed) = close(&dir.path().join("closed")) else { return };
+        let cut = list();
+        drop(closed);
+        assert_eq!(names(&cut), [&format!("{deep}/world.bundle"), "ui.bundle"]);
+        assert_names_unlisted(&cut, "closed");
+        let held: Vec<_> = programs.iter().map(|path| close(path)).collect();
+        let cut = list();
+        drop(held);
+        assert_eq!((names(&cut).len(), &cut["coverage"]["status"]), (2, &json!("partial")), "{cut}");
+        let said = unread(&cut).unwrap();
+        assert!(["game.exe (", "game.pak (", "game.pck (", "ui.bundle ("].iter().all(|name| said.contains(name)), "{said}");
     }
 
     #[test]

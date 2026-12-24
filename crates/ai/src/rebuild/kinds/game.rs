@@ -49,6 +49,26 @@ fn says_play(request: &str) -> bool {
         })
 }
 
+/// What comes before an engine's name in a request for it. "To" needs a port before it, as for the
+/// languages in stacks.toml: a car is "left to rust".
+const ASKED_WITH: [&str; 15] = [
+    "in",
+    "with",
+    "using",
+    "port it to",
+    "port this to",
+    "from python to",
+    "from go to",
+    "from golang to",
+    "from java to",
+    "from javascript to",
+    "from typescript to",
+    "from node to",
+    "from csharp to",
+    "from dotnet to",
+    "from electron to",
+];
+
 pub struct GameKind;
 
 impl GameKind {
@@ -74,7 +94,8 @@ impl TargetKind for GameKind {
     fn detect(&self, cx: &DetectCx) -> Option<u32> {
         // Built with a game engine (the person picked a game on Make): a game whatever its words
         // say ("Clone <its title> 1:1" never says "game").
-        if game::Builder::from_stack(cx.stack).is_some() {
+        // The Rust default is rewritten to the Bevy stack when the build uses it.
+        if game::Builder::from_stack(cx.stack).is_some() || cx.stack == "Bevy" {
             Some(200)
         // Not plain "player": a video or music player is an app (#953).
         } else if says_play(&cx.request)
@@ -119,16 +140,20 @@ impl TargetKind for GameKind {
         game::Builder::for_game(made).stack()
     }
 
-    /// An engine named in the request ("…in Rust", "with Godot"), as whole words.
+    /// An engine named in the request ("…in Rust", "with Godot", "port it to Rust"), as whole words.
+    /// Rust is also a language: a Rust library the request names too ("in Rust with Bevy") says more.
     fn named_stack(&self, cx: &DetectCx) -> Option<&'static str> {
         game::Builder::ALL
             .into_iter()
             .find(|b| {
                 let n = b.name().to_lowercase();
                 let short = n.split(' ').next().unwrap_or(&n).to_string();
-                [&n, &short].iter().any(|w| ["in", "with", "using"].iter().any(|p| cx.words.contains(&format!(" {p} {w} "))))
+                [&n, &short].iter().any(|w| ASKED_WITH.iter().any(|p| cx.words.contains(&format!(" {p} {w} "))))
             })
-            .map(game::Builder::stack)
+            .map(|b| {
+                let library = (b == game::Builder::Rust).then(|| stacks::asked_for_among(&cx.words, stacks::is_rust)).flatten();
+                library.map_or(b.stack(), |s| s.name.as_str())
+            })
     }
 
     fn studies_folder(&self) -> bool {
@@ -164,7 +189,8 @@ impl TargetKind for GameKind {
     fn follow_up_sections(&self, cx: &BriefCx) -> Vec<String> {
         if cx.assets && cx.ws.manifest.generate_assets {
             vec![assets_note(cx.ws, cx.image_model)]
-        } else if !cx.ws.assets().is_empty() {
+        } else if cx.ws.assets().iter().any(|a| !a.file.is_empty()) {
+            // A charge for a failed generation is listed with no file: only saved ones are kept.
             vec![ASSETS_NOW_OFF.to_string()]
         } else {
             Vec::new()
@@ -184,7 +210,8 @@ impl TargetKind for GameKind {
 }
 
 /// Deep mode with the original's files: the build says which it used (`app/CREDITS.md`) and that
-/// it is for private use (`app/README.md` with `PRIVATE_USE_NOTE`), as the brief asks.
+/// it is for private use (`app/README.md` with `PRIVATE_USE_NOTE`), as the brief asks; or, when
+/// it used none, `app/CREDITS.md` says so with `NO_ORIGINALS_NOTE`.
 pub struct CreditsCheck;
 
 impl CreditsCheck {
@@ -272,6 +299,11 @@ fn is_game_word(w: &str) -> bool {
 fn credits(app: &Path) -> (bool, String) {
     // Whitespace collapsed, so a wrapped line still counts.
     let read = |name: &str| std::fs::read_to_string(app.join(name)).unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    // Files the extraction step took out of the game are in the build, whatever CREDITS.md says.
+    let extracted = std::fs::read_dir(app.join("Original")).is_ok_and(|mut d| d.next().is_some());
+    if !extracted && read("CREDITS.md").contains(NO_ORIGINALS_NOTE) {
+        return (true, "app/CREDITS.md says the build uses none of the original's files.".into());
+    }
     let mut add = Vec::new();
     if !read("README.md").contains(PRIVATE_USE_NOTE) {
         add.push(format!("start app/README.md with this line, as written: \"{PRIVATE_USE_NOTE}\""));
@@ -281,8 +313,16 @@ fn credits(app: &Path) -> (bool, String) {
     }
     if add.is_empty() {
         (true, "app/README.md says the build is for private use and app/CREDITS.md lists the original's files.".into())
+    } else if extracted {
+        (false, format!("The original game's files are in app/Original/, so {}.", add.join(", and ")))
     } else {
-        (false, format!("This build uses the original game's own files, so {}.", add.join(", and ")))
+        (
+            false,
+            format!(
+                "If this build uses any of the original game's own files, {}. If it uses none, write this line in app/CREDITS.md instead, as written: \"{NO_ORIGINALS_NOTE}\"",
+                add.join(", and ")
+            ),
+        )
     }
 }
 
@@ -328,5 +368,21 @@ A private copy.",
         )
         .unwrap();
         assert!(!credits(d.path()).0, "the note must be there as written");
+    }
+
+    /// #2266: a build that uses none of the original's files says so instead of claiming it does,
+    /// unless files extracted from the game are in it.
+    #[test]
+    fn a_build_without_the_originals_files_says_so_instead() {
+        let d = tempfile::tempdir().unwrap();
+        let (ok, note) = credits(d.path());
+        assert!(!ok && note.contains(NO_ORIGINALS_NOTE), "the way out is offered: {note}");
+        std::fs::write(d.path().join("CREDITS.md"), format!("# Credits\n\n{NO_ORIGINALS_NOTE}\n")).unwrap();
+        let (ok, note) = credits(d.path());
+        assert!(ok && !note.contains("README"), "{note}");
+        std::fs::create_dir_all(d.path().join("Original")).unwrap();
+        std::fs::write(d.path().join("Original/MANIFEST.md"), "- Rock.png").unwrap();
+        let (ok, note) = credits(d.path());
+        assert!(!ok && note.contains(PRIVATE_USE_NOTE) && !note.contains(NO_ORIGINALS_NOTE), "extracted files are in the build: {note}");
     }
 }

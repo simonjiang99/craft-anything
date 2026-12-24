@@ -74,8 +74,9 @@ pub trait DeepDecompiler: Send + Sync {
         None
     }
     /// Decompile the function at `entry` (an address in the engine's own space). `Ok(None)` means
-    /// the engine has no better answer. `waiting` gets a line now and then while it waits (#1714).
-    fn decompile(&self, entry: u64, waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, GhidraError>;
+    /// the engine has no better answer. `cancel` is checked while waiting for the engine or its
+    /// reply. `waiting` gets a line now and then while it waits (#1714).
+    fn decompile(&self, entry: u64, cancel: &dyn Fn() -> bool, waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, GhidraError>;
     /// List the functions the engine found.
     fn list_functions(&self) -> Result<Vec<DeepFunction>, GhidraError>;
 }
@@ -140,7 +141,8 @@ pub struct Config {
     pub language_id: Option<String>,
     /// A compiler-spec id paired with `language_id`, passed as `-cspec` (ignored without one).
     pub compiler_spec: Option<String>,
-    /// Java's memory for Ghidra in GB ([`HEAP_GB`] bounds it); `None`: half this computer's memory.
+    /// Java's memory for Ghidra in GB ([`SET_HEAP_GB`] bounds it); `None`: half this computer's
+    /// memory, within [`HEAP_GB`].
     pub memory_gb: Option<u64>,
 }
 
@@ -189,9 +191,15 @@ pub(crate) fn analyse_args(
     a
 }
 
-/// The memory Java may give Ghidra, in GB: at least 4 (Ghidra's own default of 2 GB crawls or runs
-/// out on a big game), at most 31 (past that Java loses its compressed pointers).
+/// The memory Java may give Ghidra when the person hasn't set it, in GB: at least 4 (Ghidra's own
+/// default of 2 GB crawls or runs out on a big game), at most 31 (past that Java loses its
+/// compressed pointers).
 pub const HEAP_GB: std::ops::RangeInclusive<u64> = 4..=31;
+
+/// The memory a person may set for Ghidra, in GB. Below [`HEAP_GB`]'s floor too: on a computer or
+/// container with little memory a 4 GB heap can stall everything else, while a small program
+/// analyses fine in 1 GB (#2425). The floor of 4 is for the automatic amount only.
+pub const SET_HEAP_GB: std::ops::RangeInclusive<u64> = 1..=31;
 
 /// A rough guide to the memory a program of a given size wants: (programs up to this many MB,
 /// GB). Bigger than the last row: [`BIG_PROGRAM_GB`].
@@ -210,9 +218,9 @@ fn auto_heap_gb(machine_gb: Option<u64>) -> u64 {
     (machine_gb.unwrap_or(16) / 2).clamp(*HEAP_GB.start(), *HEAP_GB.end())
 }
 
-/// The Java heap setting for a run.
+/// The Java heap setting for a run: the person's amount within [`SET_HEAP_GB`], or the automatic one.
 fn ghidra_heap(cfg: &Config) -> String {
-    let gb = cfg.memory_gb.map(|g| g.clamp(*HEAP_GB.start(), *HEAP_GB.end())).unwrap_or_else(|| auto_heap_gb(machine_memory_gb()));
+    let gb = cfg.memory_gb.map(|g| g.clamp(*SET_HEAP_GB.start(), *SET_HEAP_GB.end())).unwrap_or_else(|| auto_heap_gb(machine_memory_gb()));
     format!("{gb}G")
 }
 
@@ -466,7 +474,9 @@ fn headless(cfg: &Config, runtime_root: &Path, args: Vec<OsString>, lifetime: Du
         .env("XDG_CACHE_HOME", runtime_root.join("tmp"))
         .env("XDG_CONFIG_HOME", runtime_root.join("home"))
         .env("XDG_DATA_HOME", runtime_root.join("home"))
-        // Ghidra's launcher reads this for the headless Java heap.
+        // Ghidra's launcher reads this for the headless Java heap (12.1 and later; before that its
+        // `support/analyzeHeadless` sets a fixed 2 GB and reads no variable). Every start, the
+        // analysis and the bridge, comes through here, so each gets the same amount.
         .env("GHIDRA_HEADLESS_MAXMEM", ghidra_heap(cfg))
         .stdin(StdinMode::Closed)
         .timeout(lifetime)
@@ -568,20 +578,20 @@ fn release(lock: &Path) -> Result<(), GhidraError> {
 
 /// The start of the folder names Ghidra gives this system's native programs (`mac_arm_64`, ...).
 /// None where we don't know them, so nothing is refused there.
-fn native_folder_prefix() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        Some("mac_")
-    } else if cfg!(target_os = "linux") {
-        Some("linux_")
-    } else if cfg!(windows) {
-        Some("win_")
-    } else {
-        None
+fn native_folder_prefix(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("macos", _) => Some("mac_"),
+        // The `linux_x86_64` program of the public releases doesn't run on ARM.
+        ("linux", "aarch64") => Some("linux_arm"),
+        ("linux", _) => Some("linux_"),
+        ("windows", _) => Some("win_"),
+        _ => None,
     }
 }
 
 /// Whether an install at `root` has a decompiler for a system whose folders start with `prefix`.
-/// Ghidra's public releases leave macOS out, and building them puts them under `build/os`.
+/// Ghidra's public releases leave out macOS and Linux on ARM, and building them puts them under
+/// `build/os`.
 /// An install laid out in a way we don't recognise counts as having one: Ghidra then decides.
 fn has_decompiler_for(root: &Path, prefix: &str) -> bool {
     let decompiler = root.join("Ghidra").join("Features").join("Decompiler");
@@ -598,21 +608,23 @@ fn has_decompiler_for(root: &Path, prefix: &str) -> bool {
     })
 }
 
-/// Stops before a long analysis that couldn't lead to pseudo-code: without its decompiler program
-/// Ghidra analyses for as long as ever and then answers nothing.
-fn check_decompiler(analyze_headless: &Path) -> Result<(), GhidraError> {
-    let Some(prefix) = native_folder_prefix() else { return Ok(()) };
+/// Where the decompiler program is built (`support/gradle`) when the install at this launcher has
+/// none for this computer. Cheap enough for the status: it lists two small folders at most.
+fn decompiler_to_build(analyze_headless: &Path) -> Option<PathBuf> {
+    let prefix = native_folder_prefix(std::env::consts::OS, std::env::consts::ARCH)?;
     // <install>/support/analyzeHeadless; a linked launcher is followed to the real install.
     let launcher = std::fs::canonicalize(analyze_headless).unwrap_or_else(|_| analyze_headless.to_path_buf());
-    let Some(root) = launcher.parent().and_then(Path::parent) else { return Ok(()) };
-    if has_decompiler_for(root, prefix) {
-        return Ok(());
-    }
-    let gradle = root.join("support").join("gradle");
-    Err(GhidraError::Launch(format!(
-        "this Ghidra has no decompiler program for this computer, which its public downloads leave out on macOS. Build it once by running `./gradlew buildNatives` in {}",
-        gradle.display()
-    )))
+    let root = launcher.parent().and_then(Path::parent)?;
+    (!has_decompiler_for(root, prefix)).then(|| root.join("support").join("gradle"))
+}
+
+/// Stops before a long analysis that couldn't lead to pseudo-code: without its decompiler program
+/// Ghidra analyses for as long as ever and then answers nothing.
+fn check_decompiler(cfg: &Config) -> Result<(), GhidraError> {
+    let Some(folder) = decompiler_to_build(&cfg.analyze_headless) else { return Ok(()) };
+    let inherited = std::env::var_os("JAVA_HOME").map(PathBuf::from);
+    let java = get::java_in_use(&cfg.analyze_headless, cfg.java_home.as_deref(), inherited.as_deref());
+    Err(GhidraError::NoDecompiler(get::MissingDecompiler::new(folder, &java)))
 }
 
 /// Make sure the target is analysed and saved in its cached project, analysing it now if no one
@@ -628,7 +640,10 @@ pub fn analyse(
     cancel: &Cancel<'_>,
     progress: &Progress<'_>,
 ) -> Result<PathBuf, GhidraError> {
-    check_decompiler(&cfg.analyze_headless)?;
+    check_decompiler(cfg)?;
+    // A Java known to be too old (or a folder set as Ghidra's Java with none in it) stops here,
+    // before the program starts, with the versions spelled out.
+    get::check_java(cfg)?;
     let started = Instant::now();
     let minutes = || started.elapsed().as_secs() / 60;
     let deadline = started + cfg.startup_timeout;
@@ -860,7 +875,7 @@ impl DeepDecompiler for Session {
         self.image_base
     }
 
-    fn decompile(&self, entry: u64, waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, GhidraError> {
+    fn decompile(&self, entry: u64, cancel: &dyn Fn() -> bool, waiting: &dyn Fn(&str)) -> Result<Option<DeepFunction>, GhidraError> {
         let said = std::cell::RefCell::new(String::new());
         // Once a minute, from the first: most decompiles take seconds and say nothing.
         let say = |since: Instant, what: &dyn Fn(u64) -> String| {
@@ -874,6 +889,9 @@ impl DeepDecompiler for Session {
         // A decompile ahead of this one holds the bridge, for up to its own request time (#1711).
         let queued = Instant::now();
         let mut client = loop {
+            if cancel() {
+                return Err(GhidraError::Cancelled);
+            }
             match self.client.try_lock() {
                 Ok(g) => break g,
                 Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
@@ -886,6 +904,9 @@ impl DeepDecompiler for Session {
         let asked = Instant::now();
         let limit = REQUEST_TIME.as_secs() / 60;
         let still = || {
+            if cancel() {
+                return true;
+            }
             say(asked, &|m| format!("Ghidra is decompiling this function ({m} min so far; it gives up at {limit} min)"));
             false
         };

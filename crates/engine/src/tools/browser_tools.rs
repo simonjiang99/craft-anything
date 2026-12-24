@@ -36,7 +36,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "List the debuggable targets (pages, workers, iframes) of a loopback CDP endpoint with their ids, kinds and origin-only URLs, plus the browser product and protocol version. Read-only discovery over HTTP; no WebSocket.",
             "See which pages are open in a browser you can inspect.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ListTargetsParams>,
             web_pages_list,
@@ -47,7 +47,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Passively observe one page over CDP for a short window: frame origins, a DOM summary (node names/types and attribute names with value lengths only), parsed scripts (optionally their sources, each with its sha256), resources, and — each opt-in — accessibility names, console entries, network request outlines, WebSocket outlines and storage key names. Never navigates, clicks or evaluates. Cookies, auth headers and storage values are never kept; JSON bodies become outlines.",
             "Look at what a web page is made of and what it loads, without touching it or exposing passwords.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<InspectPageParams>,
             web_page_show,
@@ -58,7 +58,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Fetch the scripts a live page has loaded over CDP and run the built-in JavaScript analyser on them: chunk graph, module boundaries, routes, HTTP endpoints and vendor fingerprints. Optionally decodes inline (data:) source maps and fetches same-origin maps. Passive; nothing is executed.",
             "Map how a website's JavaScript is put together, straight from a running page.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<AnalyzeBundleParams>,
             web_page_js_analyze,
@@ -69,7 +69,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Passively watch one page over a longer window (default 10s) and record a bounded timeline of network request outlines, console entries, WebSocket frame outlines and navigation/lifecycle events, all data-minimised. Never navigates or evaluates.",
             "Watch what a web page does over a few seconds — what it loads and sends — without touching it.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ObserveSessionParams>,
             web_page_watch,
@@ -80,7 +80,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Best effort: enable the experimental WebMCP CDP domain and collect any tools the page advertises (names and declared input outlines only) during a short window. The tools are never invoked. Honest when the browser does not support the domain.",
             "Check whether a web page offers built-in AI tools, without running any of them.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<DiscoverWebmcpParams>,
             web_mcp_tools_list,
@@ -91,7 +91,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Capture a PNG screenshot of the current state of one page and return it inline with its sha256 (plus bytes, dimensions, base64). Passive; the page is not navigated.",
             "Take a picture of a web page as it looks right now.",
             Toolset::Browser,
-            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS),
+            Effects::NETWORK_EVIDENCE.union(Effects::LAUNCHES_PROCESS).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<ScreenshotParams>,
             web_page_screenshot_take,
@@ -102,7 +102,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Compare two web_page_show captures (frame origins, elements, resources, endpoints and script URLs added or removed), or two web_walkthrough_record runs step by step (steps aligned by step_id, then position: action, status, URL, error and artifact changes; network requests; event counts). normalization lists plain text replacements (e.g. a build id) applied to both sides first. Pure computation over evidence; no browser.",
             "See what changed between two looks at a web page.",
             Toolset::Browser,
-            Effects::EVIDENCE,
+            Effects::EVIDENCE.union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<CompareCapturesParams>,
             web_snapshots_compare,
@@ -124,7 +124,11 @@ pub fn specs() -> Vec<ToolSpec> {
             "Run a scripted browser session (goto/click/fill/press/select/wait; elements by CSS selector, test_id, or role and accessible name; optional step_id per step) over CDP, attaching to a loopback endpoint or launching a located Chromium. A fixed environment (viewport, locale, time zone, colour scheme, reduced motion, service workers; 1280x720, en-US, UTC, light by default) makes runs repeatable. Captures per-step network request outlines and optional screenshots; keep_bodies can also keep request/response bodies and header values (off by default, credentials and declared secrets redacted). storage can start the run with cookies and local/session storage (values treated as secrets). capture records screenshot, DOM, accessibility tree, history and storage key names after each step and/or at the end. capture.events records console, page errors, WebSockets, frames, workers, popups and (blocked) downloads, each tagged with its step. Executes page interactions and accesses the network, so it needs your approval; declared secrets are redacted in every encoding and bodies are reduced to outlines.",
             "Drive a website through a few steps and record what it does, with your permission.",
             Toolset::Browser,
-            Effects::EVIDENCE.union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::ACCESSES_NETWORK).union(Effects::LAUNCHES_PROCESS),
+            Effects::EVIDENCE
+                .union(Effects::EXECUTES_FOREIGN_CODE)
+                .union(Effects::ACCESSES_NETWORK)
+                .union(Effects::LAUNCHES_PROCESS)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Nothing,
             schema_of::<WalkthroughParams>,
             web_walkthrough_record,
@@ -263,7 +267,9 @@ fn web_pages_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let rows: Vec<Value> = targets.iter().take(2000).map(target_row).collect();
+    // In the person's own browser only the study tab is listed, not their other tabs.
+    let ours = |t: &&Value| browser.tab.as_deref().is_none_or(|id| t.get("id").and_then(Value::as_str) == Some(id));
+    let rows: Vec<Value> = targets.iter().filter(ours).take(2000).map(target_row).collect();
     let pages = rows.iter().filter(|r| r["type"] == "page").count();
     let summary = format!("{} target(s) at {} ({} page(s)); {} {}.", rows.len(), browser.endpoint.origin, pages, browser.product, browser.version);
     let ev = EvidenceBuilder::new(
@@ -906,7 +912,7 @@ fn web_page_show(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
     let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let flags = CaptureFlags {
@@ -1034,7 +1040,7 @@ fn web_page_js_analyze(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, T
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
     let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let flags = CaptureFlags { script_sources: true, network: false, console: false, ..CaptureFlags::default() };
@@ -1233,7 +1239,7 @@ fn web_page_watch(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
     let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let flags = CaptureFlags { network: true, console: true, websocket_outlines: p.with_websocket_outlines, ..CaptureFlags::default() };
@@ -1293,7 +1299,7 @@ fn web_mcp_tools_list(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, To
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
     let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let mut dialogs = Vec::new();
@@ -1372,7 +1378,7 @@ fn web_page_screenshot_take(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutp
     let dl = deadline(ctx, p.timeout_secs)?;
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), p.launch, p.headless, p.no_sandbox, &dl)?;
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let page_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
     let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let shot = client.call("Page.captureScreenshot", json!({"format": "png"}), None, &dl);
@@ -2315,8 +2321,14 @@ fn web_walkthrough_record(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput
     // Default to launching when no endpoint is given.
     let launch = p.launch || p.cdp_endpoint.is_none();
     let browser = resolve_browser(ctx, p.cdp_endpoint.as_deref(), launch, p.headless, p.no_sandbox, &dl)?;
+    // Blocking downloads applies to the whole browser and outlasts the run: in the person's own
+    // browser it would block their other tabs' downloads too.
+    if browser.tab.is_some() && p.capture.events.contains(&EventFamily::Downloads) {
+        return Err(ToolError::invalid("downloads can't be recorded in your own browser: blocking them there would block your other tabs' downloads too")
+            .with_remediation("Leave downloads out of capture.events, or study the site in a private browser (web_site_open without cdp_endpoint)."));
+    }
     let targets = cdp::json_list(&browser.endpoint, &dl)?;
-    let target = web_common::pick_target(&targets, p.target_id.as_deref(), Some("page"))?;
+    let target = browser.page_target(&targets, p.target_id.as_deref())?;
     let start_url = web_common::sanitize_url(target.get("url").and_then(Value::as_str).unwrap_or_default());
     let mut client = web_common::connect_target_answering_dialogs(&browser, target, PAGE_MAX_MESSAGE, &dl)?;
     let declared: Vec<String> = p.hidden_values.iter().chain(p.storage.values()).cloned().collect();
@@ -2608,4 +2620,4 @@ pub(crate) fn click_at(client: &mut CdpClient, x: f64, y: f64, dl: &Deadline) ->
 mod script_check;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

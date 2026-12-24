@@ -4,7 +4,7 @@
 
 use craft_anything_disasm::dataflow::def_use;
 use craft_anything_disasm::pseudo::lift;
-use craft_anything_disasm::{Function, Image, Program, XrefKind};
+use craft_anything_disasm::{Function, Image, Program, XrefKind, is_objc_message};
 use craft_anything_evidence::{Confidence, Limitation, Location};
 use craft_anything_formats::hints::{Hint, detect};
 use craft_anything_formats::{Binary, Format};
@@ -50,9 +50,119 @@ fn program_limitations(prog: &Program) -> Vec<Limitation> {
 // ---------------------------------------------------------------------------------------------
 // Triage
 
+/// What a file kept beside a desktop Flutter program is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlutterRole {
+    /// The `flutter_assets` folder.
+    Assets,
+    /// The app's compiled Dart code (the Dart AOT snapshot: `app.so`, `libapp.so`, `App`).
+    DartCode,
+    /// The Flutter engine library.
+    Engine,
+}
+
+impl FlutterRole {
+    fn id(self) -> &'static str {
+        match self {
+            FlutterRole::Assets => "assets",
+            FlutterRole::DartCode => "dart_code",
+            FlutterRole::Engine => "engine",
+        }
+    }
+}
+
+/// A file a desktop Flutter build keeps at a fixed place beside its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlutterFile {
+    /// Relative to the program's folder, `/`-separated.
+    pub path: &'static str,
+    pub role: FlutterRole,
+    /// A folder rather than a file.
+    pub dir: bool,
+}
+
+const fn ff(path: &'static str, role: FlutterRole, dir: bool) -> FlutterFile {
+    FlutterFile { path, role, dir }
+}
+
+const FLUTTER_WINDOWS: [FlutterFile; 3] = [
+    ff("data/app.so", FlutterRole::DartCode, false),
+    ff("data/flutter_assets", FlutterRole::Assets, true),
+    ff("flutter_windows.dll", FlutterRole::Engine, false),
+];
+const FLUTTER_LINUX: [FlutterFile; 3] = [
+    ff("lib/libapp.so", FlutterRole::DartCode, false),
+    ff("data/flutter_assets", FlutterRole::Assets, true),
+    ff("lib/libflutter_linux_gtk.so", FlutterRole::Engine, false),
+];
+// A Mac program sits in App.app/Contents/MacOS; the frameworks are in Contents/Frameworks.
+const FLUTTER_MAC: [FlutterFile; 3] = [
+    ff("../Frameworks/App.framework/App", FlutterRole::DartCode, false),
+    ff("../Frameworks/App.framework/Resources/flutter_assets", FlutterRole::Assets, true),
+    ff("../Frameworks/FlutterMacOS.framework", FlutterRole::Engine, true),
+];
+
+/// Where a desktop Flutter build of this format keeps its Dart code, assets and engine, for the
+/// caller (which does the file-system checks) to look for beside the program.
+pub fn flutter_files_beside(format: Format) -> &'static [FlutterFile] {
+    match format {
+        Format::Pe => &FLUTTER_WINDOWS,
+        Format::Elf => &FLUTTER_LINUX,
+        Format::MachO => &FLUTTER_MAC,
+        _ => &[],
+    }
+}
+
+/// [`triage`] for a program whose folder was looked at: `beside` lists the
+/// [`flutter_files_beside`] entries that exist, each with the path to show for it.
+pub fn triage_beside(bin: &Binary, data: &[u8], file_name: &str, beside: &[(FlutterFile, String)]) -> Report {
+    let mut hints = detect(bin, data);
+    if !beside.is_empty() {
+        let files = beside.iter().map(|(f, _)| f.path).collect::<Vec<_>>().join(", ");
+        let seen = format!("a Flutter build's files beside the program ({files})");
+        match hints.iter_mut().find(|h| h.id == "flutter") {
+            Some(h) => {
+                h.strength = "strong";
+                h.evidence = format!("{}; {seen}", h.evidence);
+            }
+            None => hints.push(Hint { id: "flutter", category: "framework", label: "Flutter (Dart)".into(), strength: "strong", evidence: seen }),
+        }
+    }
+    let dart = beside.iter().find(|(f, _)| f.role == FlutterRole::DartCode).map(|(_, p)| p.as_str());
+    let mut r = triage_hints(bin, data, file_name, &hints, dart);
+    let Some(flutter) = hints.iter().find(|h| h.id == "flutter" && h.strength == "strong") else {
+        return r;
+    };
+    let where_dart = match bin.format {
+        Format::Pe => "data\\app.so beside the program",
+        Format::Elf => "lib/libapp.so beside the program",
+        Format::MachO => "Contents/Frameworks/App.framework/App",
+        _ => "a separate library (libapp.so)",
+    };
+    let sentence = match &dart {
+        Some(p) => format!(" Its own code is compiled Dart (a Dart AOT snapshot) in {p}, not in this file: analyse that file."),
+        None => format!(" A Flutter app keeps its own code as compiled Dart (a Dart AOT snapshot) in a separate file, usually {where_dart}."),
+    };
+    r.summary.push_str(&sentence);
+    r.result["plain_english"] = json!(r.summary);
+    r.result["flutter"] = json!({
+        "confidence": Confidence::Observed,
+        "evidence": flutter.evidence,
+        "dart_code": dart,
+        "files": beside.iter().map(|(f, p)| json!({"role": f.role.id(), "path": p})).collect::<Vec<_>>(),
+    });
+    if let Some(path) = dart {
+        r.locations.push(Location::new("path", path).with_label("compiled Dart code (Dart AOT snapshot)"));
+    }
+    r
+}
+
 /// A plain-English description of what a native binary is, plus where to go next.
 pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
-    let hints = detect(bin, data);
+    triage_beside(bin, data, file_name, &[])
+}
+
+fn triage_hints(bin: &Binary, data: &[u8], file_name: &str, hints: &[Hint], dart_path: Option<&str>) -> Report {
     let os = match bin.format {
         Format::Elf => {
             if bin.libraries.iter().any(|l| l.contains("liblog.so") || l.contains("libandroid")) {
@@ -77,7 +187,10 @@ pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
         "core" => "a crash dump (memory of a program that crashed)",
         _ => "a program",
     };
-    let lang: Vec<&Hint> = hints.iter().filter(|h| matches!(h.category, "language" | "runtime" | "framework")).collect();
+    // Any program can quote Flutter's marker strings, including this detector. Keep that weak
+    // evidence in toolchain_hints without turning it into a Flutter verdict or Dart guidance.
+    let lang: Vec<&Hint> =
+        hints.iter().filter(|h| matches!(h.category, "language" | "runtime" | "framework") && (h.id != "flutter" || h.strength == "strong")).collect();
     let packers: Vec<&Hint> = hints.iter().filter(|h| matches!(h.category, "packer" | "protector" | "installer")).collect();
     let has = |id: &str| hints.iter().any(|h| h.id == id);
     // An AnyCPU .NET assembly has a 32-bit PE header but runs at the machine's own size.
@@ -132,9 +245,15 @@ pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
         toolsets.push("javascript");
         tools.insert(0, ("js_app_map", "the app's logic is JavaScript inside resources/app.asar, not in this file"));
     }
-    if has("flutter") {
-        toolsets.push("android");
-        tools.insert(0, ("android_flutter_identify", "Flutter apps keep their Dart code in a snapshot (libapp.so)"));
+    if hints.iter().any(|h| h.id == "flutter" && h.strength == "strong") && dart_path.is_none() {
+        if matches!(os, "Windows" | "Mac") || (os == "Linux" && bin.kind == "executable") {
+            toolsets.push("formats");
+            tools
+                .insert(0, ("app_folder_explain", "pass the absolute path of the install folder or macOS app bundle to inspect its Flutter engine and assets"));
+        } else {
+            toolsets.push("android");
+            tools.insert(0, ("android_flutter_identify", "Flutter apps keep their Dart code in a snapshot (libapp.so)"));
+        }
     }
     if bin.format == Format::MachO || has("objc") || has("swift") {
         toolsets.push("apple");
@@ -158,9 +277,22 @@ pub fn triage(bin: &Binary, data: &[u8], file_name: &str) -> Report {
     if !packers.is_empty() {
         tools.insert(0, ("core_overview_show", "check section entropy; packed code must be unpacked (run in a sandbox) before static analysis helps"));
     }
-    toolsets.dedup();
+    let mut next = Vec::new();
     let mut seen = BTreeSet::new();
-    let next: Vec<Value> = tools.into_iter().filter(|(t, _)| seen.insert(*t)).map(|(t, why)| json!({"tool": t, "why": why})).collect();
+    if let Some(path) = dart_path {
+        // The macOS App framework is Mach-O. The Dart snapshot reader accepts ELF libraries.
+        let (set, tool, why) = if bin.format == Format::MachO {
+            ("apple", "apple_macho_show", "inspect the Mach-O framework containing the app's compiled Dart code")
+        } else {
+            ("android", "android_dart_snapshot_show", "the app's own code is this Dart AOT snapshot: its packages and names")
+        };
+        toolsets.push(set);
+        seen.insert(tool);
+        next.push(json!({"tool": tool, "args": {"path": path}, "why": why}));
+    }
+    next.extend(tools.into_iter().filter(|(t, _)| seen.insert(*t)).map(|(t, why)| json!({"tool": t, "why": why})));
+    let mut seen_sets = BTreeSet::new();
+    toolsets.retain(|set| seen_sets.insert(*set));
     let result = json!({
         "plain_english": plain,
         "format": bin.format,
@@ -216,7 +348,7 @@ pub fn overview(img: &Image, prog: &Program, file_name: &str) -> Report {
             "instructions": prog.stats.instructions,
             "strings": prog.strings.len(),
             "imports": bin.imports.len(),
-            "exports": bin.exports.len(),
+            "exports": bin.exports.len() + bin.forwarded_exports.len(),
             "symbols": bin.symbols.len(),
             "cross_references": prog.stats.xrefs,
             "jump_tables": prog.stats.jump_tables,
@@ -348,6 +480,8 @@ pub fn callers(prog: &Program, f: &Function, names: Names<'_>) -> Vec<Value> {
 /// Category of an imported API, for the API-boundary view.
 pub fn api_category(name: &str) -> &'static str {
     let n = name.trim_start_matches('_').to_ascii_lowercase();
+    // For a message, what it asks counts, not that it is sent.
+    let n = n.strip_prefix("objc_msgsend$").unwrap_or(&n);
     let has = |xs: &[&str]| xs.iter().any(|x| n.contains(x));
     if has(&["socket", "connect", "send", "recv", "http", "internet", "winhttp", "getaddrinfo", "curl", "ssl_", "nsurl", "wsa"]) {
         "network"
@@ -427,8 +561,19 @@ pub fn native_api(prog: &Program, f: &Function, names: Names<'_>) -> Report {
     if !indirect.is_empty() {
         r = r.limit("indirect_calls_unresolved", "calls through registers or tables were not resolved statically");
     }
+    r.limitations.extend(undecoded_instructions([f]));
     r.locations.push(Location::address(f.entry));
     r
+}
+
+/// Says that instructions of these functions couldn't be read.
+pub fn undecoded_instructions<'a>(functions: impl IntoIterator<Item = &'a Function>) -> Option<Limitation> {
+    craft_anything_disasm::program::undecoded_in(functions).map(|(code, message)| Limitation::new(code, message))
+}
+
+/// Says that instructions of any function couldn't be read.
+pub fn undecoded_anywhere(prog: &Program) -> Option<Limitation> {
+    prog.undecoded_limitation().map(|(code, message)| Limitation::new(code.clone(), message.clone()))
 }
 
 /// Everything about one function.
@@ -556,6 +701,7 @@ fn call_graph_capped(prog: &Program, start: u64, forward: bool, max_depth: usize
     if edges_capped {
         limitations.push(Limitation::new("truncated", format!("stopped after {max_edges} call edges")));
     }
+    limitations.extend(undecoded_anywhere(prog));
     let truncated = truncated || edges_capped;
     limitations.push(Limitation::new("direct_calls_only", "only statically resolved calls are followed; calls through pointers are not"));
     let total: usize = levels.values().map(Vec::len).sum();
@@ -685,6 +831,7 @@ pub fn call_path(prog: &Program, start: u64, goal: Option<Goal<'_>>, forward: bo
         _ => format!("{} reaches {} functions.", fname(prog, names, start), seen.len().saturating_sub(1)),
     };
     let mut r = Report::new(result, summary, Confidence::Derived).limit("direct_calls_only", "only statically resolved calls are followed");
+    r.limitations.extend(undecoded_anywhere(prog));
     r.locations.push(Location::address(start));
     if let Some(Goal::Function(a)) = goal {
         r.locations.push(Location::address(a));
@@ -831,6 +978,7 @@ pub fn xrefs_to_name(prog: &Program, user: &BTreeMap<u64, String>, name: &str, n
         summary,
         Confidence::Derived,
     );
+    r.limitations.extend(undecoded_anywhere(prog));
     r.locations.push(Location::address(addr).with_label(name));
     r
 }
@@ -875,9 +1023,19 @@ pub fn objc_classes(img: &Image, pattern: &str) -> Report {
 pub fn objc_protocols(img: &Image) -> Report {
     let meta = craft_anything_formats::macho::objc_metadata(&img.data, &img.bin);
     let mut protocols: Vec<Value> = meta.protocols.iter().map(|p| json!({"name": p.name, "address": hex(p.addr), "methods": p.methods})).collect();
-    // Swift protocol descriptors from symbols.
-    let swift: BTreeSet<String> =
-        img.bin.symbols.iter().filter_map(|s| craft_anything_formats::swift::classify(&s.name)).filter(|c| c.category == "protocols").map(|c| c.path).collect();
+    // Swift protocols from their records and from symbols.
+    let declared = craft_anything_formats::swift::declared_types(&img.data, &img.bin);
+    let mut swift: BTreeSet<String> = img
+        .bin
+        .symbols
+        .iter()
+        .filter(|s| s.defined)
+        .filter_map(|s| craft_anything_formats::swift::classify(&s.name))
+        // The other symbols can be those of an extension of another library's protocol.
+        .filter(|c| c.category == "protocols" && c.role == "protocol descriptor")
+        .map(|c| c.path)
+        .collect();
+    swift.extend(declared.types.into_iter().filter(|t| t.category == "protocols").map(|t| t.path));
     for s in &swift {
         protocols.push(json!({"name": s, "swift": true}));
     }
@@ -886,11 +1044,23 @@ pub fn objc_protocols(img: &Image) -> Report {
     if img.bin.format != Format::MachO {
         r = r.limit("not_macho", "Objective-C metadata only exists in Mach-O images");
     }
+    r.limitations.extend(declared.warnings.into_iter().map(|w| Limitation::new("swift_types", w)));
     r
 }
 
-pub fn swift_types(bin: &Binary, category: Option<&str>, pattern: Option<&str>) -> Report {
+pub fn swift_types(img: &Image, category: Option<&str>, pattern: Option<&str>) -> Report {
+    let bin = &img.bin;
+    let declared = craft_anything_formats::swift::declared_types(&img.data, bin);
     let mut groups: BTreeMap<&str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut records = 0usize;
+    for t in &declared.types {
+        if category.is_some_and(|cat| cat != t.category) || pattern.is_some_and(|p| !glob_like(&t.path, p)) {
+            continue;
+        }
+        records += 1;
+        let role = if t.category == "protocols" { "protocol descriptor" } else { "type descriptor" };
+        groups.entry(t.category).or_default().insert(t.path.clone(), vec![role.into()]);
+    }
     let mut total = 0usize;
     for s in &bin.symbols {
         let Some(c) = craft_anything_formats::swift::classify(&s.name) else { continue };
@@ -904,15 +1074,16 @@ pub fn swift_types(bin: &Binary, category: Option<&str>, pattern: Option<&str>) 
         }
     }
     let counts: BTreeMap<&str, usize> = groups.iter().map(|(k, v)| (*k, v.len())).collect();
-    let summary = format!("{total} Swift symbols describing {} types.", counts.values().sum::<usize>());
+    let summary = format!("{records} Swift type records and {total} Swift symbols describing {} types.", counts.values().sum::<usize>());
     let mut r = Report::new(json!({"counts": counts, "types": groups, "symbols_examined": bin.symbols.len()}), summary, Confidence::Inferred);
     r.limitations.push(Limitation::new(
         "mangling_heuristic",
-        "types are classified from the mangled names without a full demangler; nested generic types may be misfiled",
+        "types of other libraries that this file uses are listed too; the functions and properties of a nested type may be filed under the type around it or under \"other\"",
     ));
     if bin.mitigations.stripped {
-        r.limitations.push(Limitation::new("stripped_binary", "stripped images keep few Swift symbols"));
+        r.limitations.push(Limitation::new("stripped_binary", "stripped images keep few Swift symbols, so little is said about each type"));
     }
+    r.limitations.extend(declared.warnings.into_iter().map(|w| Limitation::new("swift_types", w)));
     r
 }
 
@@ -969,7 +1140,8 @@ pub fn ui_action(img: &Image, prog: &Program, action: &str, max_depth: usize, ma
             }
         }
     }
-    for f in prog.functions.values() {
+    // The stub that sends a message handles nothing.
+    for f in prog.functions.values().filter(|f| !is_objc_message(&f.name)) {
         let n = fname(prog, names, f.entry);
         if glob_like(&n, action) && !handlers.iter().any(|(a, _)| *a == f.entry) {
             handlers.push((f.entry, format!("{n} (name matches)")));
@@ -978,7 +1150,7 @@ pub fn ui_action(img: &Image, prog: &Program, action: &str, max_depth: usize, ma
     // Code that references the action as a string (selector registration, command tables).
     for s in prog.strings.iter().filter(|s| s.text == action || s.text.trim_end_matches(':') == action.trim_end_matches(':')) {
         for x in prog.xrefs_to.get(&s.addr).map(Vec::as_slice).unwrap_or(&[]) {
-            if let Some(f) = prog.function_containing(x.from)
+            if let Some(f) = prog.function_containing(x.from).filter(|f| !is_objc_message(&f.name))
                 && !handlers.iter().any(|(a, _)| *a == f.entry)
             {
                 handlers.push((f.entry, format!("{} (uses the string \"{}\")", fname(prog, names, f.entry), s.text)));
@@ -1110,6 +1282,7 @@ pub fn value_trace(img: &Image, prog: &Program, f: &Function, o: &ValueTraceOpts
     });
     let mut r = Report::new(result, summary, Confidence::Derived);
     r.limitations.push(Limitation::new("register_level", "values are tracked through registers only; memory and stack slots are not followed"));
+    r.limitations.extend(undecoded_instructions(seen.iter().filter_map(|a| prog.functions.get(a))));
     if du.truncated {
         r.limitations.push(Limitation::new("truncated", "hit max_nodes or max_edges"));
     }
@@ -1120,7 +1293,7 @@ pub fn value_trace(img: &Image, prog: &Program, f: &Function, o: &ValueTraceOpts
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craft_anything_disasm::{Limits, NoControl};
+    use craft_anything_disasm::{Limits, NoControl, Xref};
     use craft_anything_testkit as tk;
     use std::sync::Arc;
 
@@ -1140,7 +1313,8 @@ mod tests {
         assert_eq!(plain.result["stripped"], true);
 
         let mut go = elf.clone();
-        go.extend_from_slice(b"\xff Go buildinf:\x08\x02go1.22.3\0");
+        go.resize(go.len().next_multiple_of(16), 0);
+        go.extend_from_slice(&tk::formats::go_buildinfo_inline("go1.22.3", ""));
         let t = triage(&bin, &go, "g");
         assert!(!t.summary.contains("(stripped)"), "{}", t.summary);
         assert!(t.summary.contains("pclntab"), "{}", t.summary);
@@ -1155,6 +1329,52 @@ mod tests {
     }
 
     #[test]
+    fn triage_names_a_desktop_flutter_build_and_its_dart_code() {
+        // #2227, #2738: imports and companion files identify Flutter. Quoted text stays a weak
+        // hint without a Flutter verdict or Dart-specific guidance.
+        let pe = tk::flutter::flutter_windows_exe();
+        let bin = craft_anything_formats::parse_binary(&pe).unwrap();
+        let t = triage(&bin, &pe, "localsend_app.exe");
+        assert_eq!(t.result["flutter"]["confidence"], "observed", "{}", t.result);
+        assert_eq!(t.result["flutter"]["dart_code"], Value::Null);
+        assert!(t.summary.contains("Flutter") && t.summary.contains("data\\app.so"), "{}", t.summary);
+
+        let text = tk::flutter::pe_mentioning_flutter();
+        let bin = craft_anything_formats::parse_binary(&text).unwrap();
+        let t = triage(&bin, &text, "app.exe");
+        assert!(t.result.get("flutter").is_none(), "{}", t.result);
+        assert!(!t.summary.contains("Flutter") && !t.summary.contains("Dart"), "{}", t.summary);
+        assert!(t.result["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "weak"));
+        assert!(
+            !t.result["next_steps"].as_array().unwrap().iter().any(|s| matches!(s["tool"].as_str(), Some("app_folder_explain" | "android_flutter_identify")))
+        );
+        assert_eq!(t.confidence, Confidence::Inferred);
+
+        let dart = r"C:\Apps\LocalSend\data\app.so".to_string();
+        let beside: Vec<(FlutterFile, String)> = flutter_files_beside(Format::Pe)
+            .iter()
+            .filter(|f| f.role != FlutterRole::Engine)
+            .map(|f| (*f, if f.role == FlutterRole::DartCode { dart.clone() } else { r"C:\Apps\LocalSend\data\flutter_assets".into() }))
+            .collect();
+        let t = triage_beside(&bin, &text, "app.exe", &beside);
+        assert_eq!(t.result["flutter"]["confidence"], "observed", "{}", t.result);
+        assert_eq!(t.result["flutter"]["dart_code"], dart.as_str());
+        assert_eq!(t.result["flutter"]["files"].as_array().unwrap().len(), 2);
+        assert_eq!(t.result["next_steps"][0]["tool"], "android_dart_snapshot_show");
+        assert_eq!(t.result["next_steps"][0]["args"]["path"], dart.as_str());
+        assert!(t.summary.contains(&dart) && t.result["plain_english"] == t.summary.as_str(), "{}", t.summary);
+        assert!(t.locations.iter().any(|l| l.kind == "path" && l.value == dart));
+
+        // The layout alone, with nothing in the program, still names Flutter.
+        let plain = tk::pe64();
+        let bin = craft_anything_formats::parse_binary(&plain).unwrap();
+        assert!(triage(&bin, &plain, "craft.exe").result.get("flutter").is_none());
+        let t = triage_beside(&bin, &plain, "craft.exe", &beside);
+        assert_eq!(t.result["flutter"]["confidence"], "observed", "{}", t.result);
+        assert!(t.result["toolchain_hints"].as_array().unwrap().iter().any(|h| h["id"] == "flutter" && h["strength"] == "strong"));
+    }
+
+    #[test]
     fn triage_calls_an_anycpu_assembly_any_cpu_not_32_bit() {
         let data = tk::managed::managed_assembly(1);
         let bin = craft_anything_formats::parse_binary(&data).unwrap();
@@ -1165,6 +1385,53 @@ mod tests {
     }
 
     #[test]
+    fn flutter_next_steps_accept_the_desktop_app_or_its_snapshot() {
+        let linux = tk::elf64(tk::ElfArch::X86_64, false).0;
+        for (data, engine, reader, set) in [
+            (tk::flutter::flutter_windows_exe(), "flutter_windows.dll", "android_dart_snapshot_show", "android"),
+            (linux, "libflutter_linux_gtk.so", "android_dart_snapshot_show", "android"),
+            (tk::macho64(), "@rpath/FlutterMacOS.framework/FlutterMacOS", "apple_macho_show", "apple"),
+        ] {
+            let mut bin = craft_anything_formats::parse_binary(&data).unwrap();
+            bin.libraries.push(engine.into());
+            let report = triage(&bin, &data, "runner");
+            assert_eq!(report.result["next_steps"][0]["tool"], "app_folder_explain");
+            assert!(report.result["recommended_toolsets"].as_array().unwrap().iter().any(|s| s == "formats"));
+
+            let file = flutter_files_beside(bin.format).iter().find(|f| f.role == FlutterRole::DartCode).unwrap();
+            let report = triage_beside(&bin, &data, "runner", &[(*file, file.path.into())]);
+            let step = &report.result["next_steps"][0];
+            assert_eq!(step["tool"], reader);
+            assert_eq!(step["args"]["path"], file.path);
+            assert!(report.result["recommended_toolsets"].as_array().unwrap().iter().any(|s| s == set));
+            assert!(!report.result["next_steps"].as_array().unwrap().iter().any(|s| s["tool"] == "android_flutter_identify"));
+        }
+
+        let data = tk::flutter::libapp_so(tk::flutter::SymbolTable::Sections);
+        let bin = craft_anything_formats::parse_binary(&data).unwrap();
+        assert_eq!(triage(&bin, &data, "libapp.so").result["next_steps"][0]["tool"], "android_flutter_identify");
+    }
+
+    /// Every message goes through `objc_msgSend`, which alone counted as use of the network.
+    #[test]
+    fn a_message_is_sorted_by_what_it_asks_for() {
+        assert_eq!(api_category("_objc_msgSend$weigh:"), api_category("_weigh:"));
+        assert_eq!(api_category("_objc_msgSend$connectToHost:"), "network");
+    }
+
+    /// It has the message's name and uses the selector's text, as a handler might.
+    #[test]
+    fn the_stub_that_sends_a_message_does_not_handle_it() {
+        let (img, mut p) = setup(tk::macho64());
+        let stub = p.functions.values_mut().last().unwrap();
+        stub.name = "_objc_msgSend$tapButton:".into();
+        let text = p.strings.iter().find(|s| s.text == "tapButton:").unwrap().addr;
+        p.xrefs_to.entry(text).or_default().push(Xref { from: stub.entry, to: text, kind: XrefKind::String });
+        let r = ui_action(&img, &p, "tapButton:", 4, 50, 100, &|_| None);
+        assert_eq!(r.result["handlers"].as_array().unwrap().len(), 1, "{}", r.result);
+    }
+
+    #[test]
     fn calls_out_counts_tail_calls() {
         let (elf, _) = tk::elf64(tk::ElfArch::X86_64, true);
         let (_, p) = setup(elf);
@@ -1172,9 +1439,11 @@ mod tests {
         let mut main = p.function_by_name("main").unwrap().clone();
         let before = function_info(&p, &main, &none)["calls_out"].as_u64().unwrap();
         main.tail_calls.push(p.function_by_name("helper").unwrap().entry);
+        main.tail_sites.push(main.entry);
         let info = function_info(&p, &main, &none);
         assert_eq!(info["calls_out"].as_u64().unwrap(), before + 1);
         assert_eq!(info["tail_calls"], 1);
+        assert_eq!(callees(&p, &main, &none).len() as u64, before + 1);
     }
 
     #[test]
@@ -1248,10 +1517,51 @@ mod tests {
         let u = ui_action(&img, &p, "tapButton:", 4, 50, 100, &none);
         assert_eq!(u.result["handlers"].as_array().unwrap().len(), 1, "{}", u.result);
         assert!(u.summary.contains("1 handlers"));
-        let s = swift_types(&img.bin, None, None);
+        let s = swift_types(&img, None, None);
         assert_eq!(s.result["symbols_examined"], 4);
         let t = triage(&img.bin, &img.data, "app");
         assert!(t.result["recommended_toolsets"].as_array().unwrap().iter().any(|x| x == "apple"));
+    }
+
+    /// A type listed by its record and by its symbols is one type, and stripping loses none.
+    #[test]
+    fn swift_types_come_from_the_records_and_the_symbols() {
+        let word = |v: i32| v.to_le_bytes();
+        // `FarmKit` at 0 and its struct `Farm` at 12, then their two names.
+        let contexts = [&word(0)[..], &word(0), &word(16), &word(0x51), &word(-16), &word(12), b"FarmKit\0Farm\0\0\0\0"].concat();
+        let types = word(12 - 48);
+        let data = tk::apple::macho_min(tk::apple::CPU_ARM64, 6, &[], &[("__const", &contexts), ("__swift5_types", &types)]);
+        let mut img = Image::parse(Arc::from(data)).unwrap();
+        let stripped = swift_types(&img, None, None);
+        assert_eq!(stripped.result["counts"], json!({"structs": 1}));
+        assert!(stripped.result["types"]["structs"]["FarmKit.Farm"].is_array(), "{}", stripped.result);
+        assert_eq!(swift_types(&img, Some("classes"), None).result["counts"], json!({}));
+
+        let addr = img.bin.sections.iter().find(|s| s.name == "__const").unwrap().addr + 12;
+        for name in ["_$s7FarmKit0A0VMn", "_$s7FarmKit0A0VMa"] {
+            img.bin.symbols.push(craft_anything_formats::binary::Symbol {
+                name: name.into(),
+                demangled: None,
+                addr,
+                size: 0,
+                kind: craft_anything_formats::binary::SymbolKind::Data,
+                global: true,
+                weak: false,
+                defined: true,
+                dynamic: false,
+            });
+        }
+        let both = swift_types(&img, None, None);
+        assert_eq!(both.result["counts"], json!({"structs": 1}));
+        assert_eq!(both.result["types"]["structs"]["FarmKit.Farm"], json!(["type descriptor", "metadata accessor"]));
+        // `feed()`, which this library adds to a protocol of another one, declares no protocol here,
+        // nor does a symbol of a class with an unknown end.
+        for name in ["_$s4Food5FeedsP7FarmKitE4feedyyF", "_$s7FarmKit3CowCMpx"] {
+            img.bin.symbols[0].name = name.into();
+            assert_eq!(objc_protocols(&img).result["protocols"], json!([]), "{name}");
+        }
+        img.bin.symbols[0].name = "_$s7FarmKit5FeedsMp".into();
+        assert_eq!(objc_protocols(&img).result["protocols"], json!([{"name": "FarmKit.Feeds", "swift": true}]));
     }
 
     /// #351: feature_paths reports actual matching function count beyond CAP and records truncated limitation.

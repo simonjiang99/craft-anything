@@ -3,6 +3,8 @@
 //! [`super::web_common::Browser::resolve`]). `web_site_capture` records what a rebuild needs —
 //! full-page screenshots at several widths, the rendered HTML, design tokens, a layout outline,
 //! assets, links and form outlines — into a folder. `web_site_close` ends the browser.
+//! Given the person's own running browser's loopback debugging endpoint, `web_site_open` studies
+//! the site in a new tab of it instead, and that tab is closed again at the end.
 //!
 //! Data minimisation: form field values, cookies and storage are never read; the capture holds
 //! what any visitor sees on the page.
@@ -13,7 +15,7 @@ use super::native_common::spec;
 use super::site_sign_in;
 use super::web_common::{self, Browser, LaunchOptions, ProfileChoice};
 use crate::tool::{Caller, Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
-use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, PAGE_MAX_MESSAGE};
+use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, PAGE_MAX_MESSAGE, WsConn};
 use craft_anything_evidence::{Authority, Confidence, Coverage, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex};
 use craft_anything_platform::sync::Mutex;
 use schemars::JsonSchema;
@@ -21,6 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -28,14 +31,15 @@ pub fn specs() -> Vec<ToolSpec> {
         spec(
             "web_site_open",
             "Open a website",
-            "Load a web page (http/https) in a private browser owned by this session (fresh profile, no history or logins) at a chosen window size, wait for it to finish loading, and report its final address, title and size. When web_site_sign_in saved a sign-in for that exact site, the private profile starts with a copy of it (signed_in: false opens signed out; true requires one). Every browser tool then inspects this page unless given another endpoint. Runs the site's scripts, so it needs your approval.",
+            "Load a web page (http/https) in a private browser owned by this session (fresh profile, no history or logins) at a chosen window size, wait for it to finish loading, and report its final address, title and size. When web_site_sign_in saved a sign-in for that exact site, the private profile starts with a copy of it (signed_in: false opens signed out; true requires one). With cdp_endpoint (the person's own browser started with --remote-debugging-port, loopback only) the page opens in a new tab of that browser instead, with its own sign-ins, and the tab is closed by web_site_close. Every browser tool then inspects this page unless given another endpoint. Runs the site's scripts, so it needs your approval.",
             "Open a website in a private, hidden browser so it can be studied.",
             Toolset::Browser,
             Effects::EVIDENCE
                 .union(Effects::EXECUTES_FOREIGN_CODE)
                 .union(Effects::ACCESSES_NETWORK)
                 .union(Effects::LAUNCHES_PROCESS)
-                .union(Effects::WRITES_FILESYSTEM),
+                .union(Effects::WRITES_FILESYSTEM)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("chromium"),
             schema_of::<OpenParams>,
             web_site_open,
@@ -46,7 +50,7 @@ pub fn specs() -> Vec<ToolSpec> {
             "Record the open website into a new folder: full-page PNG screenshots at each requested width, the rendered HTML, design tokens (fonts, sizes, weights, text and background colours as hex, radii, shadows, spacing, content widths, CSS custom properties), the widths its CSS switches layout at, the layout at each width (page width, heading and text sizes, each section's padding, gap, content column and items per row), a layout outline of visible landmarks, headings, controls and images with positions, asset lists (images, stylesheets, scripts, font files, the requests it made), links and form outlines (never values). Writes capture.json and a README.md summary.",
             "Save pictures and a blueprint of a web page so it can be rebuilt.",
             Toolset::Browser,
-            Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM).union(Effects::ACCESSES_NETWORK),
+            Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM).union(Effects::ACCESSES_NETWORK).union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("chromium"),
             schema_of::<CaptureParams>,
             web_site_capture,
@@ -57,7 +61,11 @@ pub fn specs() -> Vec<ToolSpec> {
             "On the open website, open up to max_states of its visible menus, pop-ups, tabs and collapsed sections (aria-expanded, aria-haspopup, unselected tabs, <summary>; never form controls or submit buttons) one at a time: click it, take a screenshot, record what changed (expanded, a dialog appeared, the tab or the address changed), then put the page back. Writes state-<n>.png and states.json into a new folder. Clicking runs the site's own code, so it needs your approval.",
             "Open the site's menus, pop-ups and tabs and photograph each, so a rebuild can match them too.",
             Toolset::Browser,
-            Effects::EVIDENCE.union(Effects::WRITES_FILESYSTEM).union(Effects::EXECUTES_FOREIGN_CODE).union(Effects::ACCESSES_NETWORK),
+            Effects::EVIDENCE
+                .union(Effects::WRITES_FILESYSTEM)
+                .union(Effects::EXECUTES_FOREIGN_CODE)
+                .union(Effects::ACCESSES_NETWORK)
+                .union(Effects::CARRIES_TARGET_CONTENT),
             Requires::Engine("chromium"),
             schema_of::<StatesParams>,
             web_page_states_capture,
@@ -82,14 +90,44 @@ pub struct SiteBrowser {
     pub endpoint: Endpoint,
     pub product: String,
     pub version: String,
-    pub url: Mutex<String>,
-    /// What went wrong while the last page opened ([`page_health`]); web_site_capture records it.
-    pub health: Mutex<Value>,
+    /// What the site's tab shows, as `web_site_open` left it.
+    shown: Mutex<ShownPage>,
     /// The site key whose saved sign-in this browser started with; `None`: a fresh private profile.
     pub signed_in: Option<String>,
     /// Revision of the saved profile copied at launch; `None` for a fresh profile.
     pub sign_in_revision: Option<String>,
+    /// The tab we opened in the person's own browser; `None`: the browser is our private one.
+    pub own_tab: Option<String>,
+    /// `web_site_close` closed that tab already.
+    tab_closed: AtomicBool,
     _owner: Mutex<Browser>,
+}
+
+/// What the site's tab shows. Replaced as a whole the moment `web_site_open` sends its tab to an
+/// address, so an open that fails part-way leaves nothing from the page before it; an open that
+/// fails before that leaves it as it was, as the tab is.
+#[derive(Debug, Default)]
+struct ShownPage {
+    /// In the private browser, the tab `web_site_open` loaded the site in. The tools after it read
+    /// that tab: the browser can list a page of its own (its new-tab page) first (#3151).
+    tab: Option<String>,
+    /// The address `web_site_open` was asked for, before any redirect.
+    requested: String,
+    /// What went wrong while it loaded ([`page_health`]), which web_site_capture records; `None`
+    /// until it finished loading.
+    health: Option<Value>,
+}
+
+impl Drop for SiteBrowser {
+    // The person's browser and their other tabs stay as they were: only our own tab is closed.
+    fn drop(&mut self) {
+        if let Some(id) = self.own_tab.as_ref().filter(|_| !self.tab_closed.load(Ordering::SeqCst)) {
+            let dl = Deadline::new(Duration::from_secs(3), crate::tool::CancelToken::default());
+            if let Err(e) = browser_call(&self.endpoint, "Target.closeTarget", json!({"targetId": id}), &dl) {
+                log::warn!("couldn't close the study tab in your browser: {:?} ({:?})", e.code, e.category);
+            }
+        }
+    }
 }
 
 impl SiteBrowser {
@@ -125,6 +163,11 @@ pub struct OpenParams {
     /// false: a fresh private profile; true: it must be saved (an error otherwise).
     #[serde(default)]
     pub signed_in: Option<bool>,
+    /// Open the page in a new tab of the person's own running browser instead of a private one:
+    /// its loopback debugging endpoint (http://127.0.0.1:9222, ws://127.0.0.1:9222/devtools/browser/…
+    /// or just 9222), from starting it with --remote-debugging-port. Its own sign-ins apply.
+    #[serde(default)]
+    pub cdp_endpoint: Option<String>,
 }
 
 fn d_width() -> u32 {
@@ -158,6 +201,46 @@ pub(crate) fn shown_url(url: &str) -> String {
     web_common::sanitize_url(url).split(['?', '#']).next().unwrap_or_default().to_string()
 }
 
+/// New-tab pages browsers load from the web (host, path start): Edge's and Chrome's.
+const WEB_NEW_TAB_PAGES: [(&str, &str); 2] = [("ntp.msn.com", "/edge/ntp"), ("www.google.com", "/_/chrome/newtab")];
+
+/// Whether `here` is a page of the browser's own rather than a website: only http(s) addresses are
+/// ever opened ([`check_url`]), so any other scheme (`chrome:`, `edge:`, `about:`,
+/// `chrome-search:`, `brave:`, `vivaldi:`…) is the browser's, and so are the new-tab pages it
+/// loads from the web, unless that page is what `opened` (the address the site was opened at)
+/// already was. Nothing is compared with the opened address otherwise, so a site that redirected
+/// elsewhere (to `www.`, a country domain or a sign-in host) is still captured.
+///
+/// The opened address counts only when written plainly (see `plain`): the exemption fails closed,
+/// so an oddly written one is not exempt and the page the tab shows is judged as it is.
+fn browsers_own_page(here: &str, opened: &str) -> bool {
+    // The address's host and the rest after it, lower-cased, and whether that host was written
+    // plainly; `None` for a scheme other than http(s). The host loses the scheme's default port
+    // written exactly and a final dot.
+    let web = |u: &str| {
+        let u = u.trim().to_ascii_lowercase();
+        let (rest, port) = match u.strip_prefix("https://") {
+            Some(r) => (r, ":443"),
+            None => (u.strip_prefix("http://")?, ":80"),
+        };
+        let (authority, path) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+        // A sign-in part is set aside to read the page the browser shows; it makes the address
+        // not plain.
+        let (signed, host) = authority.rsplit_once('@').map_or((false, authority), |(_, h)| (true, h));
+        let host = host.strip_suffix(port).unwrap_or(host);
+        let host = host.strip_suffix('.').unwrap_or(host);
+        // Only letters, digits, dots and hyphens: no backslash, percent sign, other port
+        // spelling, space or control character.
+        let plain = !signed && !host.is_empty() && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        Some((host.to_string(), path.to_string(), plain))
+    };
+    let new_tab = |(host, path, _): &(String, String, bool)| WEB_NEW_TAB_PAGES.iter().any(|(h, p)| host == h && path.starts_with(p));
+    match web(here) {
+        None => true,
+        Some(shown) => new_tab(&shown) && !web(opened).is_some_and(|o| o.2 && new_tab(&o)),
+    }
+}
+
 /// Open a page, reusing a live browser only when its requested profile still matches.
 fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let p: OpenParams = parse_params(params)?;
@@ -165,8 +248,15 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     if !(320..=3840).contains(&p.width) || !(320..=4000).contains(&p.height) {
         return Err(ToolError::invalid("width must be 320..=3840 and height 320..=4000"));
     }
+    let own = p.cdp_endpoint.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(own_endpoint).transpose()?;
+    if own.is_some() && p.signed_in == Some(true) {
+        return Err(ToolError::invalid(
+            "signed_in: true uses a saved sign-in, but cdp_endpoint opens the page in your own browser, which keeps its own sign-ins",
+        )
+        .with_remediation("Leave out signed_in, or leave out cdp_endpoint."));
+    }
     let dl = deadline(ctx, p.timeout_secs)?;
-    let saved = chosen_sign_in(ctx.session, &url, p.signed_in)?;
+    let saved = if own.is_some() { None } else { chosen_sign_in(ctx.session, &url, p.signed_in)? };
     let reservation = saved.as_ref().map(|s| site_sign_in::lock_site(ctx.session, &s.key)).transpose()?;
     // Re-read under the reservation: a different engine may have replaced or forgotten it.
     let saved = if reservation.is_some() { chosen_sign_in(ctx.session, &url, p.signed_in)? } else { saved };
@@ -174,10 +264,19 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     // A browser started for another sign-in (or none) isn't reused: each site sees only its own.
     // The new one replaces it once it has started, so a failed start leaves the old one open.
     let revision = saved.as_ref().map(|s| s.revision.clone());
-    let reuse = live_site(ctx, &dl).filter(|s| reuse_profile(p.signed_in, s.signed_in.as_deref(), s.sign_in_revision.as_deref(), saved.as_ref()));
-    let site = match reuse {
-        Some(s) => s,
-        None => {
+    let reuse = live_site(ctx, &dl).filter(|s| match &own {
+        Some(ep) => s.own_tab.is_some() && s.endpoint == *ep,
+        None => s.own_tab.is_none() && reuse_profile(p.signed_in, s.signed_in.as_deref(), s.sign_in_revision.as_deref(), saved.as_ref()),
+    });
+    let site = match (reuse, own) {
+        (Some(s), _) => s,
+        (None, Some(ep)) => {
+            ctx.report(None, "Opening a new tab in your browser…");
+            let site = Arc::new(own_tab(&ep, &dl)?);
+            ctx.session.ext.insert(site.clone());
+            site
+        }
+        (None, None) => {
             ctx.report(None, if want.is_some() { "Starting a private browser with your saved sign-in…" } else { "Starting a private browser…" });
             let profile = saved.as_ref().map_or(ProfileChoice::Fresh, |s| ProfileChoice::SeededFrom(s.profile.clone()));
             let opts = LaunchOptions { headless: p.headless, profile, ..LaunchOptions::default() };
@@ -186,10 +285,11 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
                 endpoint: b.endpoint.clone(),
                 product: b.product.clone(),
                 version: b.version.clone(),
-                url: Mutex::new(String::new()),
-                health: Mutex::new(Value::Null),
+                shown: Mutex::new(ShownPage::default()),
                 signed_in: want.clone(),
                 sign_in_revision: revision,
+                own_tab: None,
+                tab_closed: AtomicBool::new(false),
                 _owner: Mutex::new(b),
             });
             ctx.session.ext.insert(site.clone());
@@ -198,17 +298,23 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     };
     drop(reservation);
     ctx.report(None, format!("Loading {url}…"));
-    let mut client = page_client(&site, &dl)?;
-    let r = navigate(&mut client, &url, p.width, p.height, p.settle_ms, &dl).and_then(|health| Ok((health, page_facts(&mut client, &dl)?)));
+    let (mut client, tab) = page_client(&site, true, &dl)?;
+    let r = prepare_page(&mut client, p.width, p.height, &dl)
+        .and_then(|()| {
+            // The tab is about to go to `url`: from here, even if the open fails, the tools after
+            // it read this tab and judge its page by this address, with no health known for it.
+            if let Ok(mut s) = site.shown.lock() {
+                *s = ShownPage { tab: site.own_tab.is_none().then_some(tab), requested: url.clone(), health: None };
+            }
+            load(&mut client, &url, p.settle_ms, &dl)
+        })
+        .and_then(|health| Ok((health, page_facts(&mut client, &dl)?)));
     cleanup(&mut client, &dl);
     let (health, facts) = r?;
+    if let Ok(mut s) = site.shown.lock() {
+        s.health = Some(health.clone());
+    }
     let final_url = facts.get("url").and_then(Value::as_str).unwrap_or(&url).to_string();
-    if let Ok(mut u) = site.url.lock() {
-        u.clone_from(&final_url);
-    }
-    if let Ok(mut h) = site.health.lock() {
-        h.clone_from(&health);
-    }
     // Clean room keeps what a visitor sees: not the page's load errors, failed requests or size in
     // elements. A dialog the page opened is something a visitor sees, so it's said either way.
     let dialogs = health.get("dialogs").cloned().unwrap_or_else(|| json!([]));
@@ -223,7 +329,14 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     };
     let title = facts.get("title").and_then(Value::as_str).unwrap_or_default().to_string();
     let shown = shown_url(&final_url);
-    let how = if want.is_some() { " signed in" } else { "" };
+    let mine = site.own_tab.is_some();
+    let how = if want.is_some() {
+        " signed in"
+    } else if mine {
+        " in your browser"
+    } else {
+        ""
+    };
     let opened = if title.is_empty() { format!("Opened {shown}{how}.") } else { format!("Opened {shown}{how}: \"{title}\".") };
     let count = |k: &str| health.get(k).and_then(Value::as_array).map_or(0, Vec::len);
     let summary = match (count("errors"), count("failed_requests")) {
@@ -232,7 +345,7 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     };
     let summary = format!("{summary}{}", dialogs_said(&dialogs));
     // Pages opened signed in often land on addresses carrying codes or tokens: keep only the path.
-    let (final_url, facts) = if want.is_some() { signed_in_urls(final_url, facts) } else { (final_url, facts) };
+    let (final_url, facts) = if want.is_some() || mine { signed_in_urls(final_url, facts) } else { (final_url, facts) };
     let browser = site.handle();
     let ev = EvidenceBuilder::new(
         "web_site_open",
@@ -240,11 +353,11 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
         browser_env(ctx.session.clean_room(), &browser),
     )
     .params(json!({"url": shown, "width": p.width, "height": p.height}))
-    .result(json!({"url": final_url, "title": title, "facts": facts, "health": health, "dialogs": dialogs, "browser": site.product, "signed_in": want.is_some(), "signed_in_site": want}))
+    .result(json!({"url": final_url, "title": title, "facts": facts, "health": health, "dialogs": dialogs, "browser": site.product, "signed_in": want.is_some(), "signed_in_site": want, "own_browser": mine}))
     .summary(summary)
     .confidence(Confidence::Observed)
     .authority(Authority::OurRun)
-    .limitation(profile_limitation(want.as_deref()))
+    .limitation(if mine { Limitation::new("own_browser", OWN_BROWSER) } else { profile_limitation(want.as_deref()) })
     .coverage(Coverage::complete(1))
     .location(Location::new("url", shown))
     .build()?;
@@ -302,10 +415,71 @@ fn profile_limitation(signed_in: Option<&str>) -> Limitation {
     }
 }
 
-/// The session's website browser when it is still answering; a dead one is dropped.
+/// Said of pages opened in the person's own browser.
+const OWN_BROWSER: &str =
+    "Opened in a new tab of your own browser: pages show what that browser is signed in to, so screenshots and page text may show your own account's data.";
+
+/// The person's own browser's endpoint: a bare port or a `ws://` debugger address stand for its
+/// `http://` origin. Only loopback is accepted ([`cdp::parse_endpoint`]), so nothing is scanned
+/// and no other computer is reached.
+fn own_endpoint(given: &str) -> Result<Endpoint, ToolError> {
+    if !given.is_empty() && given.bytes().all(|b| b.is_ascii_digit()) {
+        return cdp::parse_endpoint(&format!("http://127.0.0.1:{given}"));
+    }
+    match given.strip_prefix("ws://") {
+        Some(rest) => cdp::parse_endpoint(&format!("http://{}", rest.split('/').next().unwrap_or_default())),
+        None => cdp::parse_endpoint(given),
+    }
+}
+
+/// Largest answer to a browser-level command (a tab id, nothing bigger).
+const BROWSER_MAX_MESSAGE: usize = 1 << 20;
+
+/// One command on the browser's own connection rather than a page's: opening and closing tabs.
+fn browser_call(ep: &Endpoint, method: &str, params: Value, dl: &Deadline) -> Result<Value, ToolError> {
+    let version = cdp::json_version(ep, dl)?;
+    let ws = version.get("webSocketDebuggerUrl").and_then(Value::as_str).ok_or_else(|| {
+        ToolError::new(ErrorCode::EngineMissing, "the browser doesn't give its own debugger address (another client may be attached)")
+            .with_remediation("Close other DevTools clients of the browser and try again.")
+    })?;
+    let mut client = CdpClient::new(WsConn::connect(&cdp::ws_target(ws, ep)?, BROWSER_MAX_MESSAGE, dl)?);
+    let r = client.call(method, params, None, dl);
+    client.close(dl);
+    r
+}
+
+/// A new blank tab in the person's browser at `ep`, to study in without touching their others.
+fn own_tab(ep: &Endpoint, dl: &Deadline) -> Result<SiteBrowser, ToolError> {
+    let version = cdp::json_version(ep, dl)?;
+    let product = version.get("Browser").and_then(Value::as_str).unwrap_or("unknown").to_string();
+    let protocol = version.get("Protocol-Version").and_then(Value::as_str).unwrap_or_default().to_string();
+    let tab = browser_call(ep, "Target.createTarget", json!({"url": "about:blank"}), dl)?;
+    let id = tab.get("targetId").and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or_else(|| {
+        ToolError::new(ErrorCode::GarbledOutput, "the browser didn't say which tab it opened")
+            .with_remediation("Check the endpoint is a Chromium remote-debugging port.")
+    })?;
+    Ok(SiteBrowser {
+        endpoint: ep.clone(),
+        _owner: Mutex::new(Browser::attached(ep, &product, &protocol)),
+        product,
+        version: protocol,
+        shown: Mutex::new(ShownPage::default()),
+        signed_in: None,
+        sign_in_revision: None,
+        own_tab: Some(id.to_string()),
+        tab_closed: AtomicBool::new(false),
+    })
+}
+
+/// The session's website browser when it is still answering (and, in the person's browser, our
+/// tab is still open); a dead one is dropped.
 fn live_site(ctx: &mut Ctx<'_>, dl: &Deadline) -> Option<Arc<SiteBrowser>> {
     let site = ctx.session.ext.get::<SiteBrowser>()?;
-    if cdp::json_version(&site.endpoint, dl).is_ok() {
+    let alive = match &site.own_tab {
+        Some(id) => cdp::json_list(&site.endpoint, dl).is_ok_and(|tabs| tabs.iter().any(|t| t.get("id").and_then(Value::as_str) == Some(id))),
+        None => cdp::json_version(&site.endpoint, dl).is_ok(),
+    };
+    if alive {
         return Some(site);
     }
     ctx.session.ext.remove::<SiteBrowser>();
@@ -326,12 +500,35 @@ fn open_site(ctx: &mut Ctx<'_>, dl: &Deadline) -> Result<Arc<SiteBrowser>, ToolE
     })
 }
 
-fn page_client(site: &SiteBrowser, dl: &Deadline) -> Result<CdpClient, ToolError> {
+/// A connection to the site's tab ([`site_target`]) and that tab's id.
+fn page_client(site: &SiteBrowser, opening: bool, dl: &Deadline) -> Result<(CdpClient, String), ToolError> {
     let b = site.handle();
     let targets = cdp::json_list(&site.endpoint, dl)?;
-    let target = web_common::pick_target(&targets, None, Some("page"))?;
+    let target = site_target(site, &targets, opening)?;
+    let id = target.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
     // Nobody sits at this private browser, so a page's own alert would hold it until the deadline.
-    web_common::connect_target(&b, target, PAGE_MAX_MESSAGE, dl).map(CdpClient::answering_dialogs)
+    web_common::connect_target(&b, target, PAGE_MAX_MESSAGE, dl).map(|c| (CdpClient::answering_dialogs(c), id))
+}
+
+/// The tab the website tools work on: the study tab in the person's browser, else the tab
+/// `web_site_open` loaded the site in. The browser's first listed page is used only before a site
+/// was opened, or by `web_site_open` (`opening`) once that tab has closed: the browser lists the
+/// page that was active last first, which can be its own new-tab page rather than the site (#3151).
+fn site_target<'a>(site: &SiteBrowser, targets: &'a [Value], opening: bool) -> Result<&'a Value, ToolError> {
+    if site.own_tab.is_some() {
+        return web_common::pick_target(targets, site.own_tab.as_deref(), Some("page"));
+    }
+    let Some(id) = site.shown.lock().ok().and_then(|s| s.tab.clone()) else {
+        return web_common::pick_target(targets, None, Some("page"));
+    };
+    match targets.iter().find(|t| t.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+        Some(t) => Ok(t),
+        None if opening => web_common::pick_target(targets, None, Some("page")),
+        None => {
+            Err(ToolError::new(ErrorCode::NotFound, "The tab the website was opened in has closed.")
+                .with_remediation("Open the site again with web_site_open."))
+        }
+    }
 }
 
 /// Size the page and pin light mode, so captures don't depend on this computer's theme.
@@ -343,13 +540,24 @@ fn set_viewport(client: &mut CdpClient, width: u32, height: u32, dl: &Deadline) 
 
 /// Open `url` and wait for it to settle; returns what went wrong while it loaded ([`page_health`]).
 pub(crate) fn navigate(client: &mut CdpClient, url: &str, width: u32, height: u32, settle_ms: u64, dl: &Deadline) -> Result<Value, ToolError> {
+    prepare_page(client, width, height, dl)?;
+    load(client, url, settle_ms, dl)
+}
+
+/// Get the tab ready to load a page: its events on, its size set. The tab still shows what it did.
+fn prepare_page(client: &mut CdpClient, width: u32, height: u32, dl: &Deadline) -> Result<(), ToolError> {
     client.call("Page.enable", json!({}), None, dl)?;
     // Errors and failed requests are read from the browser's own events; a browser that refuses
     // one of these still loads the page.
     for domain in ["Runtime.enable", "Log.enable", "Network.enable"] {
         let _ = client.call(domain, json!({}), None, dl);
     }
-    set_viewport(client, width, height, dl)?;
+    set_viewport(client, width, height, dl)
+}
+
+/// Send a tab made ready by [`prepare_page`] to `url` and wait for it to settle; returns what went
+/// wrong while it loaded ([`page_health`]).
+fn load(client: &mut CdpClient, url: &str, settle_ms: u64, dl: &Deadline) -> Result<Value, ToolError> {
     let r = client.call("Page.navigate", json!({"url": url}), None, dl)?;
     if let Some(err) = r.get("errorText").and_then(Value::as_str).filter(|s| !s.is_empty()) {
         return Err(ToolError::new(ErrorCode::ProgramFailed, format!("the page didn't load: {err}"))
@@ -445,6 +653,20 @@ pub fn page_health(events: &[CdpEvent]) -> Value {
         o.insert("dialogs".into(), json!(dialogs));
     }
     health
+}
+
+fn or_logged<T>(what: &str, result: Result<T, ToolError>) -> Option<T> {
+    match result {
+        Ok(v) => Some(v),
+        Err(e) => {
+            log::warn!("couldn't {what}: {:?} ({:?})", e.code, e.category);
+            None
+        }
+    }
+}
+
+fn note_failure<T>(what: &str, result: Result<T, ToolError>) {
+    or_logged(what, result);
 }
 
 /// Evaluate one of our own read-only scripts in the page and return its JSON value.
@@ -580,8 +802,16 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     }
     let dl = deadline(ctx, p.timeout_secs.max(30))?;
     let site = open_site(ctx, &dl)?;
-    let out = create_absent_dir(&p.output_directory)?;
-    let mut client = page_client(&site, &dl)?;
+    // The tab first: a refusal (its tab has closed) leaves no folder behind, so the same call
+    // works once the site is open again.
+    let (mut client, _) = page_client(&site, false, &dl)?;
+    let out = match create_absent_dir(&p.output_directory) {
+        Ok(out) => out,
+        Err(e) => {
+            cleanup(&mut client, &dl);
+            return Err(e);
+        }
+    };
     let r = (|| -> Result<(String, Vec<Value>, usize), ToolError> {
         client.call("Page.enable", json!({}), None, &dl)?;
         set_viewport(&mut client, p.width, 900, &dl)?;
@@ -597,12 +827,12 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             let i = c.get("index").and_then(Value::as_u64).unwrap_or(n as u64).to_string();
             ctx.report(Some(n as f32 / found.len().max(1) as f32), format!("Opening {}…", c.get("label").and_then(Value::as_str).unwrap_or("a control")));
             let before = eval(&mut client, &STATE_JS.replace("__I__", &i), &dl)?;
-            let _ = eval(&mut client, &REMEMBER_TAB_JS.replace("__I__", &i), &dl);
+            note_failure("remember the selected tab", eval(&mut client, &REMEMBER_TAB_JS.replace("__I__", &i), &dl));
             if eval(&mut client, &CLICK_STATE_JS.replace("__I__", &i), &dl)? != true {
                 continue;
             }
             settle(&mut client, 700)?;
-            let after = eval(&mut client, &STATE_JS.replace("__I__", &i), &dl).unwrap_or(Value::Null);
+            let after = or_logged("read the state after the click", eval(&mut client, &STATE_JS.replace("__I__", &i), &dl)).unwrap_or(Value::Null);
             let changed = state_change(&before, &after);
             let mut row = json!({"index": n, "kind": c.get("kind"), "label": c.get("label"), "changed": changed});
             if !changed.contains(&"address changed") {
@@ -620,11 +850,11 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             if after["url"].as_str().is_some_and(|u| u != start) {
                 let _ = navigate(&mut client, &start, p.width, 900, 800, &dl)?;
                 // The page reloaded: its marks are gone, so mark the toggles again.
-                let _ = eval(&mut client, &FIND_STATES_JS.replace("__MAX__", &p.max_states.to_string()), &dl);
+                note_failure("mark the toggles again", eval(&mut client, &FIND_STATES_JS.replace("__MAX__", &p.max_states.to_string()), &dl));
             } else if after["expanded"] == "true" || after["open"] == true {
-                let _ = eval(&mut client, &CLICK_STATE_JS.replace("__I__", &i), &dl);
+                note_failure("close the toggle", eval(&mut client, &CLICK_STATE_JS.replace("__I__", &i), &dl));
             } else if changed.contains(&"tab selected") {
-                let _ = eval(&mut client, &RESELECT_TAB_JS.replace("__I__", &i), &dl);
+                note_failure("reselect the tab", eval(&mut client, &RESELECT_TAB_JS.replace("__I__", &i), &dl));
             }
             settle(&mut client, 300)?;
             states.push(row);
@@ -893,14 +1123,26 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     p.include_html &= !visitor;
     let dl = deadline(ctx, p.timeout_secs.max(30))?;
     let site = open_site(ctx, &dl)?;
-    let mut client = page_client(&site, &dl)?;
+    let (mut client, _) = page_client(&site, false, &dl)?;
     // A site that didn't open leaves the browser on its own error page (or a blank one), which
     // would be captured as if it were the site (#158).
-    let here = eval(&mut client, "location.href", &dl).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+    let here = or_logged("read the address", eval(&mut client, "location.href", &dl)).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     if here.is_empty() || here.starts_with("chrome-error:") || here == "about:blank" {
         cleanup(&mut client, &dl);
         return Err(ToolError::new(ErrorCode::NotFound, "The website didn't open, so there's nothing to capture: the browser is showing its own error page.")
             .with_remediation("Open the site again with web_site_open and make sure it loads."));
+    }
+    // Nor is a page of the browser's own, such as its new-tab page (#3151). Compared with the
+    // address asked for, not where it landed: a site that lands on a new-tab page wasn't asked
+    // for one.
+    let opened = site.shown.lock().map(|s| s.requested.clone()).unwrap_or_default();
+    if browsers_own_page(&here, &opened) {
+        cleanup(&mut client, &dl);
+        return Err(ToolError::new(
+            ErrorCode::NotFound,
+            format!("The browser showed a page of its own ({}) instead of the website, so it wasn't captured.", shown_url(&here)),
+        )
+        .with_remediation("Try again: open the site again with web_site_open at its plain address (such as https://example.com/), then capture it."));
     }
     let out = match create_absent_dir(&p.output_directory) {
         Ok(out) => out,
@@ -912,24 +1154,30 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     let r = capture_into(ctx, &mut client, &out, &p, &dl);
     // Leave the page at the first (usually desktop) width for the tools that follow.
     if let Some(w) = p.widths.first() {
-        let _ = set_viewport(&mut client, *w, 900, &dl);
+        note_failure("restore the viewport", set_viewport(&mut client, *w, 900, &dl));
     }
     cleanup(&mut client, &dl);
     let (mut blueprint, shots, html) = r?;
     let html_bytes = html.0;
     if visitor {
         visitor_view(&mut blueprint);
-    } else if let (Value::Object(b), Ok(h)) = (&mut blueprint, site.health.lock()) {
-        b.insert("health".into(), h.clone());
+    } else if let (Value::Object(b), Ok(s)) = (&mut blueprint, site.shown.lock()) {
+        // An open that stopped before the page finished loading left no health for it.
+        let health = s.health.clone().unwrap_or_else(|| json!({"unknown": "The page didn't finish loading when it was opened, so its errors weren't read."}));
+        b.insert("health".into(), health);
     }
     let signed_in = site.signed_in.is_some();
+    let own_browser = site.own_tab.is_some();
     let sign_in_page = has_password_field(&blueprint);
     if let Value::Object(b) = &mut blueprint {
-        if signed_in && let Some(u) = b.get("url").and_then(Value::as_str).map(shown_url) {
+        if (signed_in || own_browser)
+            && let Some(u) = b.get("url").and_then(Value::as_str).map(shown_url)
+        {
             b.insert("url".into(), json!(u));
         }
         b.insert("signed_in".into(), json!(signed_in));
         b.insert("signed_in_site".into(), json!(site.signed_in));
+        b.insert("own_browser".into(), json!(own_browser));
         b.insert("sign_in_page".into(), json!(sign_in_page));
     }
 
@@ -965,6 +1213,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             "files": ["README.md", "capture.json"],
             "signed_in": signed_in,
             "signed_in_site": site.signed_in,
+            "own_browser": own_browser,
             "sign_in_page": sign_in_page,
         }))
         .summary(summary)
@@ -978,7 +1227,12 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         })
         .limitations(html_cut(html))
         .limitations(site.signed_in.as_deref().map(|s| profile_limitation(Some(s))))
-        .limitations(sign_in_page.then(|| if signed_in { Limitation::new("sign_in_ended", SIGN_IN_ENDED) } else { Limitation::new("sign_in_page", SIGN_IN_HINT) }))
+        .limitations(own_browser.then(|| Limitation::new("own_browser", OWN_BROWSER)))
+        .limitations(sign_in_page.then(|| match (signed_in, own_browser) {
+            (true, _) => Limitation::new("sign_in_ended", SIGN_IN_ENDED),
+            (_, true) => Limitation::new("sign_in_page", OWN_SIGN_IN_HINT),
+            _ => Limitation::new("sign_in_page", SIGN_IN_HINT),
+        }))
         .coverage(Coverage::complete(p.widths.len() as u64))
         .location(Location::new("url", shown))
         .location(Location::new("path", out.display().to_string()))
@@ -989,6 +1243,9 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 /// Said when a page captured signed out asks for a password.
 const SIGN_IN_HINT: &str =
     "This may be a sign-in page (it asks for a password). To study what's behind it, sign in once with web_site_sign_in and capture again.";
+/// Said when a page captured in the person's own browser asks for a password.
+const OWN_SIGN_IN_HINT: &str =
+    "This may be a sign-in page (it asks for a password). To study what's behind it, sign in to the site in your own browser and capture again.";
 /// Said when a page captured with a saved sign-in still asks for a password.
 const SIGN_IN_ENDED: &str = "This was opened with your saved sign-in but may still be a sign-in page (it asks for a password): the site may have ended that sign-in. Sign in again with web_site_sign_in and capture again.";
 
@@ -1025,7 +1282,7 @@ fn capture_into(ctx: &Ctx<'_>, client: &mut CdpClient, out: &Path, p: &CapturePa
         set_viewport(client, w, 900, dl)?;
         settle(client, 900)?;
         // A page that can't be scrolled through is still photographed as it is.
-        let _ = eval(client, REVEAL_JS, dl);
+        note_failure("scroll through the page", eval(client, REVEAL_JS, dl));
         if i == 0 {
             // The blueprint is read at the first width, where the layout is the reference one.
             blueprint = eval(client, BLUEPRINT_JS, dl)?;
@@ -1097,8 +1354,9 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 
 /// Drop everything a visitor can't see: the page's metadata, CSS variables and breakpoints, the
 /// stylesheets, scripts, fonts and requests it loaded, where its pictures come from (their sizes
-/// stay), its class names, and the query strings (deployment ids, tokens) on the addresses it
-/// shows (#156). Screenshots, visible text, the measured layout and styles, links and forms are kept.
+/// stay), its class names and element ids, and the query strings (deployment ids, tokens) on the
+/// addresses it shows (#156). Screenshots, visible text, the measured layout and styles, links and
+/// forms are kept.
 fn visitor_view(blueprint: &mut Value) {
     let Value::Object(b) = blueprint else { return };
     for k in ["meta", "breakpoints", "unreadable_stylesheets", "health"] {
@@ -1112,12 +1370,18 @@ fn visitor_view(blueprint: &mut Value) {
     if let Some(Value::Array(items)) = b.get_mut("outline") {
         for item in items.iter_mut().filter_map(Value::as_object_mut) {
             item.remove("class");
+            // The element's id, like its class names: the page's markup, not what a visitor sees.
+            item.remove("id");
             item.get_mut("src").map(bare);
             item.get_mut("href").map(bare);
         }
     }
     if let Some(Value::Array(links)) = b.get_mut("links") {
         links.iter_mut().filter_map(|l| l.get_mut("href")).for_each(bare);
+    }
+    // A form's action is an address too: its query string can carry a token, like the others (#156).
+    if let Some(Value::Array(forms)) = b.get_mut("forms") {
+        forms.iter_mut().filter_map(|f| f.get_mut("action")).for_each(bare);
     }
     // "button.btn-primary" → "button": the element, not the page's class for it.
     if let Some(Value::Array(examples)) = b.get_mut("a11y").and_then(|a| a.get_mut("unnamed_examples")) {
@@ -1167,6 +1431,10 @@ fn readme(b: &Value, shots: &[Value], (html_bytes, html_total): (usize, usize), 
             "Captured with the person's saved sign-in for {}: if the site still accepted it, this is the site as they see it when signed in, and the pictures and text may show their own account's data.\n\n",
             s("/signed_in_site")
         ));
+    } else if yes("own_browser") && yes("sign_in_page") {
+        md.push_str(&format!("{OWN_SIGN_IN_HINT}\n\n"));
+    } else if yes("own_browser") {
+        md.push_str("Captured in the person's own browser: this is the site as that browser shows it, signed in if it was, and the pictures and text may show their own account's data.\n\n");
     } else if yes("sign_in_page") {
         md.push_str(&format!("{SIGN_IN_HINT}\n\n"));
     }
@@ -1225,7 +1493,9 @@ fn health_section(b: &Value) -> String {
     let list = |p: &str| b.pointer(p).and_then(Value::as_array).cloned().unwrap_or_default();
     let (errors, failed) = (list("/health/errors"), list("/health/failed_requests"));
     let mut md = String::from("## Page health\n\n");
-    if errors.is_empty() && failed.is_empty() {
+    if let Some(why) = b.pointer("/health/unknown").and_then(Value::as_str) {
+        md.push_str(&format!("Not known: {why}\n\n"));
+    } else if errors.is_empty() && failed.is_empty() {
         md.push_str("It loaded without script errors or failed requests.\n\n");
     } else {
         for e in errors.iter().take(10) {
@@ -1322,9 +1592,25 @@ pub struct CloseParams {}
 
 fn web_site_close(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
     let _: CloseParams = parse_params(params)?;
+    // The study tab in the person's browser is closed before it's let go, so a close that fails
+    // says so and can be tried again, instead of leaving the tab open behind a "closed".
+    if let Some(site) = ctx.session.ext.get::<SiteBrowser>()
+        && let Some(id) = &site.own_tab
+    {
+        let dl = Deadline::new(Duration::from_secs(5), ctx.cancel.clone());
+        browser_call(&site.endpoint, "Target.closeTarget", json!({"targetId": id}), &dl)
+            .map_err(|e| e.with_remediation("The study tab is still open in your browser: try web_site_close again, or close the tab yourself."))?;
+        site.tab_closed.store(true, Ordering::SeqCst);
+    }
     let closed = ctx.session.ext.remove::<SiteBrowser>().is_some();
     Ok(ToolOutput::Value(json!({"closed": closed})))
 }
+
+#[cfg(test)]
+mod own_browser_tests;
+
+#[cfg(test)]
+mod opened_tab_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1523,8 +1809,9 @@ mod tests {
             "health": {"errors": [{"text": "boom"}]}, "design": {"fonts": [{"value": "Inter", "count": 9}], "css_variables": {"--brand": "#123"}, "font_faces": [{"family": "Inter"}]},
             "assets": {"images": [{"src": "https://cdn.test/a.png", "w": 40, "h": 30, "alt": "logo"}], "scripts": ["https://cdn.test/app.js"], "requests": [{"url": "https://api.test/x"}]},
             "headings": [{"level": 1, "text": "Plans"}], "text": "Plans Pricing", "layouts": [{"width": 1440, "page_w": 1440}],
-            "outline": [{"tag": "img", "class": "w-full rounded-xl", "src": "https://cdn.test/hero.webp?dpl=dpl_abc123#x"}, {"tag": "a", "class": "btn", "href": "https://shop.test/plans?ref=sk-test-123"}],
+            "outline": [{"tag": "img", "class": "w-full rounded-xl", "id": "hero-9f3a", "src": "https://cdn.test/hero.webp?dpl=dpl_abc123#x"}, {"tag": "a", "class": "btn", "href": "https://shop.test/plans?ref=sk-test-123"}],
             "links": [{"text": "Plans", "href": "https://shop.test/plans?session=abc"}],
+            "forms": [{"action": "/checkout?token=tok-secret-1", "method": "post", "fields": [{"tag": "input", "type": "text", "name": "email", "label": "Email"}]}],
             "a11y": {"unnamed_examples": ["button.icon-btn", "a"]}
         });
         visitor_view(&mut b);
@@ -1535,6 +1822,13 @@ mod tests {
         assert_eq!(b["links"][0]["href"], "https://shop.test/plans");
         assert_eq!(b["a11y"]["unnamed_examples"], json!(["button", "a"]));
         assert!(!b.to_string().contains("dpl_") && !b.to_string().contains("sk-test"));
+        // The element's id is the page's markup, like its class names.
+        assert!(b["outline"].as_array().unwrap().iter().all(|i| i.get("id").is_none()));
+        // A form's action is an address, so its query string goes like the others' (#156).
+        assert_eq!(b["forms"][0]["action"], "/checkout");
+        assert!(!b.to_string().contains("tok-secret"));
+        // The form's shape stays: a visitor sees the fields.
+        assert_eq!(b["forms"][0]["fields"][0]["name"], "email");
         for gone in [
             "/meta",
             "/breakpoints",
@@ -1783,5 +2077,48 @@ for (const t of tabs) t.onclick = () => tabs.forEach(o => o.setAttribute('aria-s
         assert!(values("backgrounds").contains(&"#f5f2ec".to_string()), "{:?}", values("backgrounds"));
         assert!(values("backgrounds").contains(&"#1e66f580".to_string()), "{:?}", values("backgrounds"));
         assert_eq!(values("text_colors"), ["#2d2b26"]);
+    }
+
+    thread_local! {
+        static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    struct WarningCapture;
+
+    impl log::Log for WarningCapture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            if record.level() == log::Level::Warn {
+                WARNINGS.with(|w| w.borrow_mut().push(record.args().to_string()));
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    /// A failed best-effort step logs its operation, code and category, never the error's own text,
+    /// which can carry page content (AGENTS.md rule 20), and the capture carries on without it.
+    #[test]
+    fn failed_capture_steps_log_no_error_text() {
+        static CAPTURE: WarningCapture = WarningCapture;
+        // This is the only test in the engine crate that installs a logger.
+        log::set_logger(&CAPTURE).expect("no other logger is installed in the engine tests");
+        log::set_max_level(log::LevelFilter::Warn);
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        let secret = "reading the page failed: ReferenceError: hunter2-session-token is not defined";
+        let failing = || -> Result<u8, super::ToolError> { Err(super::ToolError::new(super::ErrorCode::ProgramFailed, secret)) };
+        let expected = failing().unwrap_err();
+        assert_eq!(super::or_logged("read the address", failing()), None);
+        super::note_failure("scroll through the page", failing());
+        assert_eq!(super::or_logged("fine", Ok::<_, super::ToolError>(7)), Some(7));
+        let lines = WARNINGS.with(|w| w.borrow().clone());
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for (line, what) in lines.iter().zip(["read the address", "scroll through the page"]) {
+            assert!(line.contains(what), "{line}");
+            assert!(line.contains(&format!("{:?}", expected.code)), "{line}");
+            assert!(line.contains(&format!("{:?}", expected.category)), "{line}");
+            assert!(!line.contains("hunter2") && !line.contains("ReferenceError"), "{line}");
+        }
     }
 }

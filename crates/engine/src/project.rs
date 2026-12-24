@@ -13,7 +13,7 @@
 
 use crate::session::Annotations;
 use crate::versioned::{Step, upgrade};
-use craft_anything_evidence::{ErrorCode, Evidence, ToolError, Unknown, is_evidence_id};
+use craft_anything_evidence::{ErrorCode, Evidence, ToolError, Unknown, is_evidence_id, sha256_hex};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -125,17 +125,41 @@ impl Project {
 
     pub fn store_evidence(&self, ev: &Evidence) -> Result<(), ToolError> {
         let path = self.evidence_path(&ev.id)?;
-        if path.exists() {
-            return Ok(());
+        let write = |ev: &Evidence| write_atomic(&path, &serde_json::to_vec_pretty(ev).map_err(|e| ToolError::internal(e.to_string()))?);
+        if !path.exists() {
+            return write(ev);
         }
-        let text = serde_json::to_vec_pretty(ev).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_atomic(&path, &text)
+        if ev.carries_target_content
+            && let Ok(saved) = self.load_evidence(&ev.id)
+            && !saved.carries_target_content
+        {
+            // Saved before its tool said that it repeats text of the target: add only that. A project
+            // that can only be read keeps the record as it is, and the caller has its answer.
+            let _ = write(&Evidence { carries_target_content: true, ..saved });
+        }
+        Ok(())
     }
 
     pub fn load_evidence(&self, id: &str) -> Result<Evidence, ToolError> {
+        Self::decode_evidence(id, &self.evidence_bytes(id)?)
+    }
+
+    /// Reuse a previously verified record only when the entire file still has the same bytes.
+    /// Metadata alone cannot detect a same-length rewrite that restores the modification time.
+    pub(crate) fn refresh_evidence(&self, id: &str, previous_digest: Option<&str>) -> Result<(Option<Evidence>, String), ToolError> {
+        let bytes = self.evidence_bytes(id)?;
+        let digest = sha256_hex(&bytes);
+        let evidence = if previous_digest == Some(digest.as_str()) { None } else { Some(Self::decode_evidence(id, &bytes)?) };
+        Ok((evidence, digest))
+    }
+
+    fn evidence_bytes(&self, id: &str) -> Result<Vec<u8>, ToolError> {
         let path = self.evidence_path(id)?;
-        let bytes = std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))?;
-        let ev: Evidence = serde_json::from_slice(&bytes).map_err(|e| ToolError::new(ErrorCode::EvidenceHashMismatch, format!("{id}: {e}")))?;
+        std::fs::read(&path).map_err(|e| ToolError::io(path.display(), e))
+    }
+
+    fn decode_evidence(id: &str, bytes: &[u8]) -> Result<Evidence, ToolError> {
+        let ev: Evidence = serde_json::from_slice(bytes).map_err(|e| ToolError::new(ErrorCode::EvidenceHashMismatch, format!("{id}: {e}")))?;
         if !ev.verify() || ev.id != id {
             return Err(ToolError::new(ErrorCode::EvidenceHashMismatch, format!("{id} was changed after it was recorded")));
         }
@@ -179,7 +203,14 @@ impl Project {
     pub fn load_unknowns(&self) -> Result<Vec<Unknown>, ToolError> {
         let mut out = Vec::new();
         let dir = self.root.join("unknowns");
-        let Ok(entries) = std::fs::read_dir(&dir) else { return Ok(out) };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            // A project without its unknowns folder has none. Any other failure (no permission, a
+            // file in its place) must not read as "no open questions": an open that would clear the
+            // previous project has to fail instead.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(ToolError::io(dir.display(), e)),
+        };
         for e in entries.flatten() {
             if let Ok(bytes) = std::fs::read(e.path()) {
                 match serde_json::from_slice::<Unknown>(&bytes) {
@@ -298,7 +329,23 @@ mod tests {
         let ev = EvidenceBuilder::new("x", Subject::default(), Environment::builtin(true)).result(serde_json::json!(1)).build().unwrap();
         p.store_evidence(&ev).unwrap();
         assert_eq!(p.load_evidence(&ev.id).unwrap(), ev);
+        // Recorded again by a tool that says now that it has text of the target: only that is new.
+        p.store_evidence(&Evidence { summary: "Again.".into(), carries_target_content: true, ..ev.clone() }).unwrap();
+        assert_eq!(p.load_evidence(&ev.id).unwrap(), Evidence { carries_target_content: true, ..ev.clone() });
         assert_eq!(p.evidence_ids(), vec![ev.id.clone()]);
+        // Where the project can only be read, the caller still has its answer.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let old = Project::create(&dir.path().join("old.cany"), "old", Purpose::Education).unwrap();
+            old.store_evidence(&ev).unwrap();
+            let folder = old.evidence_path(&ev.id).unwrap().parent().unwrap().to_path_buf();
+            let allow = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            allow(0o555);
+            let stored = old.store_evidence(&Evidence { carries_target_content: true, ..ev.clone() });
+            allow(0o755);
+            stored.unwrap();
+        }
         let path = p.evidence_path(&ev.id).unwrap();
         let text = std::fs::read_to_string(&path).unwrap().replace("\"result\": 1", "\"result\": 2");
         std::fs::write(&path, text).unwrap();
