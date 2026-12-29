@@ -587,6 +587,7 @@ fn a_ghidra_without_its_decompiler_is_not_called_ready_until_it_is_built() {
     let (system, exe) = match std::env::consts::OS {
         "macos" => ("mac_arm_64", "decompile"),
         "windows" => ("win_x86_64", "decompile.exe"),
+        "freebsd" => ("freebsd_x86_64", "decompile"),
         _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
         _ => ("linux_x86_64", "decompile"),
     };

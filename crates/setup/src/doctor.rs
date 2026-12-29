@@ -459,6 +459,7 @@ mod engine_check_tests {
             let (folder, exe) = match std::env::consts::OS {
                 "macos" => ("mac_arm_64", "decompile"),
                 "windows" => ("win_x86_64", "decompile.exe"),
+                "freebsd" => ("freebsd_x86_64", "decompile"),
                 _ if cfg!(target_arch = "aarch64") => ("linux_arm_64", "decompile"),
                 _ => ("linux_x86_64", "decompile"),
             };
