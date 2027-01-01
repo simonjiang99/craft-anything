@@ -1010,6 +1010,12 @@ been run live.
       Checked against a local stand-in for each API (#3140)
 - [ ] Send real PNG, JPEG, WebP and GIF pictures to a provider that takes them. The 1,600-token
       estimate per picture isn't every model's cost (review of #1175)
+- [ ] With `[ai] local_first` on, a build that names no builder uses the first enabled local
+      server that answers, chosen off the window thread, and never a cloud backend on its own
+      (#2460, in PR #2256). Every enabled local server is tried in turn, then `fallback_chain`;
+      when none answers, the build does not start and says which ones were tried. A named
+      builder stays named. Not yet run against a live local server
+      Claimed: supersfera-online, branch feature/r5.4-local-first
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
@@ -3270,6 +3276,13 @@ surfaces stay in the app, as do edits that depend on per-event focus.
 - [ ] Tabs, popovers, dialogs, the command palette and Settings
 - [ ] The sidebar and the side panel on Craft UI's panels, or a written reason they stay the
       app's own
+- [ ] The conversation is a virtualised list, as a recycler view is: a frame lays out and paints
+      only the messages in and near view, whatever the conversation's length, also with the
+      keyboard in it, text selected, a width change or an accessibility client attached (on
+      Windows any program's first question about the window turns that on for good). It sits on
+      Craft UI's collection contract, whose list is virtualised, extended there for rows of
+      different heights, a held place while heights are measured, and jumps to a row; a test
+      counts the rows laid out with 40 and with 4,000 messages
 - [ ] What the redesign built that Craft UI lacks (the scroll bar with its rail, the selection
       column, the "needs you" region, the one motion helper) is offered to storytold/craft-libs,
       each as its own PR there, instead of staying an app copy
